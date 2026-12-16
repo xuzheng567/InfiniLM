@@ -41,6 +41,10 @@
   ABI, include paths, Python dependencies, and operator selection. The text
   path builds against published InfiniCore `78bdc993` and its pinned
   RT/CCL/Ops source with the native MetaX provider.
+- The fused single-token GEGLU follows InfiniOps `GeluTanhApprox` in
+  `src/native/cuda/ops/gelutanh_infinilm/kernel.cuh` and preserves the BF16
+  rounding before multiplication. Codex implemented the model-specific
+  path and measured it with the published BF16 weights.
 - Codex developed the config, native text and media forward, device kernels, probes and
   parity tests with user direction. Shell/SSH, Git, Docker, Python, curl, C++17,
   repository `scripts/format.py`, clang-format and Ruff were used.

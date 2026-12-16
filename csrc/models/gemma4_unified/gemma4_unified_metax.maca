@@ -83,6 +83,17 @@ __global__ void softcap_kernel(BF16 *logits, size_t count, float cap) {
     }
 }
 
+__global__ void geglu_kernel(BF16 *gate, const BF16 *up, size_t count) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) {
+        const float value = __bfloat162float(gate[index]);
+        const float inner = 0.7978845608028654f * (value + 0.044715f * value * value * value);
+        // Preserve the BF16 rounding between the original Gelu and Mul calls.
+        const float activation = round_bf16(0.5f * value * (1.0f + tanhf(inner)));
+        gate[index] = __float2bfloat16(activation * __bfloat162float(up[index]));
+    }
+}
+
 unsigned blocks(size_t elements) {
     return static_cast<unsigned>((elements + threads - 1) / threads);
 }
@@ -122,6 +133,12 @@ int add_image_positions(void *values, const int64_t *positions, const void *tabl
 int softcap(void *logits, size_t count, float cap, void *stream) {
     softcap_kernel<<<blocks(count), threads, 0, static_cast<mcStream_t>(stream)>>>(
         static_cast<BF16 *>(logits), count, cap);
+    return mcGetLastError();
+}
+
+int geglu(void *gate, const void *up, size_t count, void *stream) {
+    geglu_kernel<<<blocks(count), threads, 0, static_cast<mcStream_t>(stream)>>>(
+        static_cast<BF16 *>(gate), static_cast<const BF16 *>(up), count);
     return mcGetLastError();
 }
 
