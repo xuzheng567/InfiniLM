@@ -233,6 +233,7 @@ inline void bind_infer_engine(py::module &m) {
                     "random_values",
                     "sampling_rows",
                     "nsa_owner_snapshot",
+                    "media_inputs",
                 };
 
                 for (auto &item : kwargs) {
@@ -261,6 +262,13 @@ inline void bind_infer_engine(py::module &m) {
                     } else if (key == "sampling_rows") {
                         if (!item.second.is_none()) {
                             input.sampling_rows = py::cast<std::vector<std::tuple<float, float, int>>>(item.second);
+                        }
+                    } else if (key == "media_inputs" && !item.second.is_none()) {
+                        using Entry = std::tuple<std::string, size_t, size_t, infinilm::runtime::Tensor,
+                                                 std::optional<infinilm::runtime::Tensor>>;
+                        for (auto &[modality, start, end, values, positions] : py::cast<std::vector<Entry>>(item.second)) {
+                            input.media_inputs.push_back({std::move(modality), start, end,
+                                                          std::move(values), std::move(positions)});
                         }
                     }
                 }

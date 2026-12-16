@@ -448,6 +448,10 @@ InferEngine::Input::to_model_input(
             : to_device(target_hidden_states),
         sample_all_positions};
     input.logical_kv_upper_bound = logical_kv_upper_bound;
+    for (const auto &media : media_inputs) {
+        input.media_inputs.push_back({media.modality, media.start, media.end,
+                                      to_device(media.values).value(), to_device(media.positions)});
+    }
 
     auto &attn_metadata = forward_context.attn_metadata;
     attn_metadata = {

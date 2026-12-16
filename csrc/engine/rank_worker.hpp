@@ -98,6 +98,7 @@ public:
         std::optional<std::vector<std::tuple<float, float, int>>> sampling_rows;
 
         std::optional<nsa::Snapshot> nsa_owner_snapshot;
+        std::vector<infinilm::InfinilmModel::MediaInput> media_inputs;
 
         infinilm::InfinilmModel::Input to_model_input(
             infinilm::runtime::Device device,
