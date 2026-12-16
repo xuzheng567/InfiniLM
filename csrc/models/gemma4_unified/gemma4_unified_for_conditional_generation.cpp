@@ -425,8 +425,14 @@ public:
                 submit<Mul>(runtime, gate, up, gate);
             }
             auto mlp = norm(runtime, linear(runtime, gate, layer.down), layer.post_mlp_norm, epsilon_);
-            submit<Add>(runtime, hidden, mlp, hidden);
-            submit<Mul>(runtime, hidden, layer.scalar, hidden);
+            if (decode) {
+                check_launch(metax::residual_add_scale(hidden->data(), mlp->data(), layer.scalar->data(),
+                                                       hidden->numel(), runtime.stream()),
+                             "residual add and layer scale");
+            } else {
+                submit<Add>(runtime, hidden, mlp, hidden);
+                submit<Mul>(runtime, hidden, layer.scalar, hidden);
+            }
         }
         hidden = norm(runtime, hidden, final_norm_, epsilon_);
         auto logits_input = input.sample_all_positions ? hidden : hidden->narrow({{0, tokens - 1, 1}});

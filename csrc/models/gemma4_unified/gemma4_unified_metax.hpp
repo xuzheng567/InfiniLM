@@ -14,6 +14,8 @@ int cast_to_bf16(const float *values, void *output, size_t count, void *stream);
 int add_image_positions(void *values, const int64_t *positions, const void *table,
                         size_t num_patches, size_t width, size_t table_rows, void *stream);
 int geglu(void *gate, const void *up, size_t count, void *stream);
+int residual_add_scale(void *hidden, const void *residual, const void *scale,
+                       size_t count, void *stream);
 int softcap(void *logits, size_t count, float cap, void *stream);
 
 } // namespace infinilm::models::gemma4_unified::metax

@@ -94,6 +94,16 @@ __global__ void geglu_kernel(BF16 *gate, const BF16 *up, size_t count) {
     }
 }
 
+__global__ void residual_add_scale_kernel(BF16 *hidden, const BF16 *residual,
+                                          const BF16 *scale, size_t count) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) {
+        // Match the intermediate BF16 write in the separate Add and Mul kernels.
+        const float sum = round_bf16(__bfloat162float(hidden[index]) + __bfloat162float(residual[index]));
+        hidden[index] = __float2bfloat16(sum * __bfloat162float(*scale));
+    }
+}
+
 unsigned blocks(size_t elements) {
     return static_cast<unsigned>((elements + threads - 1) / threads);
 }
@@ -139,6 +149,14 @@ int softcap(void *logits, size_t count, float cap, void *stream) {
 int geglu(void *gate, const void *up, size_t count, void *stream) {
     geglu_kernel<<<blocks(count), threads, 0, static_cast<mcStream_t>(stream)>>>(
         static_cast<BF16 *>(gate), static_cast<const BF16 *>(up), count);
+    return mcGetLastError();
+}
+
+int residual_add_scale(void *hidden, const void *residual, const void *scale,
+                       size_t count, void *stream) {
+    residual_add_scale_kernel<<<blocks(count), threads, 0, static_cast<mcStream_t>(stream)>>>(
+        static_cast<BF16 *>(hidden), static_cast<const BF16 *>(residual),
+        static_cast<const BF16 *>(scale), count);
     return mcGetLastError();
 }
 

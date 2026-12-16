@@ -45,6 +45,10 @@
   `src/native/cuda/ops/gelutanh_infinilm/kernel.cuh` and preserves the BF16
   rounding before multiplication. Codex implemented the model-specific
   path and measured it with the published BF16 weights.
+- The fused decode residual update follows the BF16 paths in InfiniOps
+  `src/native/cuda/ops/add/kernel.cuh` and `src/native/cuda/ops/mul/kernel.cuh`.
+  It preserves the BF16 sum before multiplication by the checkpoint layer
+  scalar. Codex implemented and validated the C550 kernel.
 - Codex developed the config, native text and media forward, device kernels, probes and
   parity tests with user direction. Shell/SSH, Git, Docker, Python, curl, C++17,
   repository `scripts/format.py`, clang-format and Ruff were used.
