@@ -7,6 +7,8 @@
 #include "gemma4_unified_checkpoint.hpp"
 #include "gemma4_unified_metax.hpp"
 
+#include <base/flash_attn_varlen_func.h>
+
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -24,6 +26,7 @@ using namespace infini::ops;
 constexpr auto bf16 = DataType::kBFloat16;
 constexpr auto metax_device = Device::Type::kMetax;
 constexpr size_t query_tile = 128;
+constexpr size_t linked_flash_attention = 16;
 
 void check_launch(int status, const char *operation) {
     if (status != 0) {
@@ -142,7 +145,8 @@ void rotate(Runtime &runtime, Tensor &values, const Tensor &positions,
 
 Tensor attend(Runtime &runtime, const DecoderLayer &layer, const Tensor &input,
               const Tensor &positions, const Tensor &cache, size_t past, size_t window,
-              size_t query_heads, float epsilon, const VisionMask &vision) {
+              size_t query_heads, float epsilon, const VisionMask &vision,
+              const Tensor &prefill_offsets) {
     const auto &config = layer.attention;
     const size_t tokens = input->size(0);
     const size_t dim = config.head_dim;
@@ -165,6 +169,21 @@ Tensor attend(Runtime &runtime, const DecoderLayer &layer, const Tensor &input,
     cached_value->narrow({{1, past, tokens}})->copy_from(runtime, value->permute({1, 0, 2}));
 
     auto context = Tensor::empty(runtime, {tokens, query_heads, dim}, bf16);
+    if (prefill_offsets && dim == 256) {
+        Config flash_config;
+        flash_config.set_implementation_index(linked_flash_attention);
+        const std::vector<int64_t> flash_window{
+            window ? static_cast<int64_t>(window - 1) : -1, window ? 0 : -1};
+        execution::submit<FlashAttnVarlenFunc>(
+            runtime, execution::RecordingPolicy::DeviceOnly, flash_config,
+            query, key, value, prefill_offsets, prefill_offsets,
+            std::optional<Tensor>{}, std::optional<Tensor>{},
+            static_cast<int64_t>(tokens), static_cast<int64_t>(tokens),
+            0.0, std::optional<double>{1.0}, true, flash_window, 0.0, false, false,
+            context, std::optional<Tensor>{}, std::optional<Tensor>{});
+        return linear(runtime, context->view({tokens, query_heads * dim}), layer.attention_output);
+    }
+
     for (size_t start = 0; start < tokens; start += query_tile) {
         const size_t count = std::min(query_tile, tokens - start);
         const size_t query_start = past + start;
@@ -209,6 +228,10 @@ public:
             throw std::invalid_argument("Gemma4Unified text requires one MetaX device, static attention and BF16 KV");
         }
         model_config_ = std::move(config);
+        const auto flash_implementations = FlashAttnVarlenFunc::active_implementation_indices(metax_device);
+        has_linked_flash_ = std::find(flash_implementations.begin(), flash_implementations.end(),
+                                      linked_flash_attention)
+                         != flash_implementations.end();
         const auto &text = config_.json().at("text_config");
         query_heads_ = text.at("num_attention_heads");
         context_length_ = text.at("max_position_embeddings");
@@ -369,6 +392,12 @@ public:
             vision.block_ids = Tensor::empty(runtime, {tokens}, DataType::kInt32);
             runtime.memcpyH2D(vision.block_ids->data(), block_ids.data(), vision.block_ids->nbytes(), false);
         }
+        Tensor prefill_offsets;
+        if (has_linked_flash_ && *past == 0 && tokens > 1 && vision.spans.empty()) {
+            const int32_t offsets[] = {0, static_cast<int32_t>(tokens)};
+            prefill_offsets = Tensor::empty(runtime, {2}, DataType::kInt32);
+            runtime.memcpyH2D(prefill_offsets->data(), offsets, sizeof(offsets), false);
+        }
         auto hidden = Tensor::empty(runtime, {tokens, config_.hidden_size()}, bf16);
         submit<Embedding>(runtime, text_ids, embedding_, hidden);
         submit<Mul>(runtime, hidden, embedding_scale_, hidden);
@@ -380,7 +409,8 @@ public:
             const auto &layer = layers_[i];
             auto attention_input = norm(runtime, hidden, layer.input_norm, epsilon_);
             auto attention = attend(runtime, layer, attention_input, positions, fc.kv_cache_vec[i],
-                                    *past, layer.attention.sliding ? window_ : 0, query_heads_, epsilon_, vision);
+                                    *past, layer.attention.sliding ? window_ : 0, query_heads_, epsilon_,
+                                    vision, prefill_offsets);
             attention = norm(runtime, attention, layer.post_attention_norm, epsilon_);
             submit<Add>(runtime, hidden, attention, hidden);
 
@@ -406,7 +436,7 @@ private:
     size_t query_heads_{}, context_length_{}, window_{};
     float epsilon_{}, softcap_{};
     int64_t pad_token_id_{};
-    bool bidirectional_vision_{};
+    bool bidirectional_vision_{}, has_linked_flash_{};
     std::vector<DecoderLayer> layers_;
     Tensor embedding_, final_norm_, embedding_scale_;
     ImageProjection image_;
