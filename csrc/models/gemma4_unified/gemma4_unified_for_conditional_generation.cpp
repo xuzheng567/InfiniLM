@@ -47,6 +47,63 @@ Tensor norm(Runtime &runtime, const Tensor &input, const Tensor &weight, float e
     return output;
 }
 
+Tensor layer_norm(Runtime &runtime, const Tensor &input, const Tensor &weight, const Tensor &bias) {
+    auto output = Tensor::empty(runtime, input->shape(), bf16);
+    submit<LayerNorm>(runtime, input, weight, std::optional<Tensor>{bias}, 1e-5f, output);
+    return output;
+}
+
+Tensor media_bf16(Runtime &runtime, const Tensor &input) {
+    if (!input || input->device() != runtime.device() || !input->is_contiguous()
+        || input->ndim() != 2 || input->numel() == 0) {
+        throw std::invalid_argument("Gemma4Unified media values must be a contiguous matrix on the MetaX device");
+    }
+    if (input->dtype() == bf16) {
+        return input;
+    }
+    if (input->dtype() != DataType::kFloat32) {
+        throw std::invalid_argument("Gemma4Unified media values must be float32 or BF16");
+    }
+    auto output = Tensor::empty(runtime, input->shape(), bf16);
+    check_launch(metax::cast_to_bf16(reinterpret_cast<const float *>(input->data()), output->data(),
+                                     input->numel(), runtime.stream()),
+                 "media cast");
+    return output;
+}
+
+struct ImageProjection {
+    Tensor patch_norm_weight, patch_norm_bias, patch_weight, patch_bias;
+    Tensor embed_norm_weight, embed_norm_bias, position_table, position_norm_weight, position_norm_bias;
+    Tensor output_weight, output_norm;
+    float epsilon{};
+
+    Tensor forward(Runtime &runtime, const InfinilmModel::MediaInput &media) const {
+        auto pixels = media_bf16(runtime, media.values);
+        if (!media.positions || !*media.positions || pixels->size(1) != patch_weight->size(1)) {
+            throw std::invalid_argument("Gemma4Unified image patch width or positions are invalid");
+        }
+        const auto &xy = *media.positions;
+        if (xy->device() != runtime.device() || xy->dtype() != DataType::kInt64
+            || !xy->is_contiguous() || xy->shape() != Shape{pixels->size(0), 2}) {
+            throw std::invalid_argument("Gemma4Unified positions must be int64 XY pairs on the MetaX device");
+        }
+        auto hidden = layer_norm(runtime, pixels, patch_norm_weight, patch_norm_bias);
+        hidden = layers::linear::dense_projection(runtime, hidden, patch_weight, patch_bias);
+        hidden = layer_norm(runtime, hidden, embed_norm_weight, embed_norm_bias);
+        check_launch(metax::add_image_positions(hidden->data(), reinterpret_cast<const int64_t *>(xy->data()),
+                                                position_table->data(), hidden->size(0), hidden->size(1),
+                                                position_table->size(0), runtime.stream()),
+                     "factorized image positions");
+        hidden = layer_norm(runtime, hidden, position_norm_weight, position_norm_bias);
+        return linear(runtime, norm(runtime, hidden, output_norm, epsilon), output_weight);
+    }
+};
+
+struct VisionMask {
+    std::vector<std::pair<size_t, size_t>> spans;
+    Tensor block_ids;
+};
+
 Tensor gemm(Runtime &runtime, const Tensor &a, const Tensor &b, const Shape &shape, bool transpose_b) {
     auto output = Tensor::empty(runtime, shape, bf16);
     submit<Gemm>(runtime, a, b, std::optional<Tensor>{}, std::optional<float>{},
@@ -72,7 +129,7 @@ void rotate(Runtime &runtime, Tensor &values, const Tensor &positions,
 
 Tensor attend(Runtime &runtime, const DecoderLayer &layer, const Tensor &input,
               const Tensor &positions, const Tensor &cache, size_t past, size_t window,
-              size_t query_heads, float epsilon) {
+              size_t query_heads, float epsilon, const VisionMask &vision) {
     const auto &config = layer.attention;
     const size_t tokens = input->size(0);
     const size_t dim = config.head_dim;
@@ -98,14 +155,23 @@ Tensor attend(Runtime &runtime, const DecoderLayer &layer, const Tensor &input,
     for (size_t start = 0; start < tokens; start += query_tile) {
         const size_t count = std::min(query_tile, tokens - start);
         const size_t query_start = past + start;
-        const size_t key_start = window && query_start >= window ? query_start - window + 1 : 0;
-        const size_t key_count = query_start + count - key_start;
+        size_t key_start = window && query_start >= window ? query_start - window + 1 : 0;
+        size_t key_end = query_start + count;
+        for (const auto &[begin, end] : vision.spans) {
+            if (begin < query_start + count && query_start < end) {
+                key_start = std::min(key_start, begin);
+                key_end = std::max(key_end, end);
+            }
+        }
+        const size_t key_count = key_end - key_start;
         auto q = query->narrow({{0, start, count}})->permute({1, 0, 2})->contiguous(runtime)->view({kv_heads, groups * count, dim});
         auto k = cached_key->narrow({{1, key_start, key_count}});
         auto v = cached_value->narrow({{1, key_start, key_count}});
         auto scores = gemm(runtime, q, k, {kv_heads, groups * count, key_count}, true);
         check_launch(metax::mask(scores->data(), query_heads * count, count, key_count,
-                                 query_start, key_start, window, runtime.stream()),
+                                 query_start, key_start, window,
+                                 vision.block_ids ? reinterpret_cast<const int32_t *>(vision.block_ids->data()) : nullptr,
+                                 runtime.stream()),
                      "causal attention mask");
         auto probabilities = Tensor::empty(runtime, scores->shape(), bf16);
         submit<Softmax>(runtime, scores, int64_t{-1}, std::optional<DataType>{}, probabilities);
@@ -136,12 +202,32 @@ public:
         window_ = text.at("sliding_window");
         epsilon_ = text.at("rms_norm_eps");
         softcap_ = text.at("final_logit_softcapping");
+        pad_token_id_ = text.at("pad_token_id");
+        bidirectional_vision_ = text.value("use_bidirectional_attention", std::string{}) == "vision";
         for (const auto &[name, shape] : checkpoint_shapes(config_)) {
             bind_weight(name, weights::Weight(runtime, shape, bf16));
         }
         const auto weight = [&](const std::string &name) { return local_weights_.at(name).tensor(); };
         embedding_ = weight("model.language_model.embed_tokens.weight");
         final_norm_ = weight("model.language_model.norm.weight");
+        const auto vision_weight = [&](const char *name) { return weight(std::string("model.vision_embedder.") + name); };
+        auto image_output_weight = weight("model.embed_vision.embedding_projection.weight");
+        auto image_output_norm = Tensor::empty(runtime, {image_output_weight->size(1)}, bf16);
+        submit<Fill>(runtime, image_output_norm, 1.0, image_output_norm);
+        image_ = {
+            vision_weight("patch_ln1.weight"),
+            vision_weight("patch_ln1.bias"),
+            vision_weight("patch_dense.weight"),
+            vision_weight("patch_dense.bias"),
+            vision_weight("patch_ln2.weight"),
+            vision_weight("patch_ln2.bias"),
+            vision_weight("pos_embedding"),
+            vision_weight("pos_norm.weight"),
+            vision_weight("pos_norm.bias"),
+            image_output_weight,
+            image_output_norm,
+            config_.json().at("vision_config").at("rms_norm_eps").get<float>(),
+        };
         embedding_scale_ = Tensor::empty(runtime, {1}, bf16);
         submit<Fill>(runtime, embedding_scale_, std::sqrt(static_cast<double>(config_.hidden_size())), embedding_scale_);
 
@@ -229,14 +315,53 @@ public:
                 && !fc.attn_metadata.static_decode_host->identity_rows)) {
             throw std::invalid_argument("Gemma4Unified received invalid static KV metadata");
         }
+        auto text_ids = ids->view({tokens});
+        VisionMask vision;
+        if (!input.media_inputs.empty()) {
+            if (*past != 0) {
+                throw std::invalid_argument("Gemma4Unified requires complete media prefill");
+            }
+            text_ids = Tensor::empty(runtime, {tokens}, ids->dtype());
+            text_ids->copy_from(runtime, ids->view({tokens}));
+            size_t previous_end = 0;
+            for (const auto &media : input.media_inputs) {
+                if (media.modality != "image" || media.start < previous_end || media.end > tokens
+                    || media.end <= media.start || !media.values || media.values->ndim() != 2
+                    || media.end - media.start != media.values->size(0)) {
+                    throw std::invalid_argument("Gemma4Unified image span or media type is invalid");
+                }
+                previous_end = media.end;
+                auto span_ids = text_ids->narrow({{0, media.start, media.end - media.start}});
+                submit<Fill>(runtime, span_ids, static_cast<double>(pad_token_id_), span_ids);
+                if (bidirectional_vision_) {
+                    if (!vision.spans.empty() && vision.spans.back().second == media.start) {
+                        vision.spans.back().second = media.end;
+                    } else {
+                        vision.spans.emplace_back(media.start, media.end);
+                    }
+                }
+            }
+        }
+        if (!vision.spans.empty()) {
+            std::vector<int32_t> block_ids(tokens, -1);
+            for (size_t i = 0; i < vision.spans.size(); ++i) {
+                const auto [begin, end] = vision.spans[i];
+                std::fill(block_ids.begin() + begin, block_ids.begin() + end, static_cast<int32_t>(i));
+            }
+            vision.block_ids = Tensor::empty(runtime, {tokens}, DataType::kInt32);
+            runtime.memcpyH2D(vision.block_ids->data(), block_ids.data(), vision.block_ids->nbytes(), false);
+        }
         auto hidden = Tensor::empty(runtime, {tokens, config_.hidden_size()}, bf16);
-        submit<Embedding>(runtime, ids->view({tokens}), embedding_, hidden);
+        submit<Embedding>(runtime, text_ids, embedding_, hidden);
         submit<Mul>(runtime, hidden, embedding_scale_, hidden);
+        for (const auto &media : input.media_inputs) {
+            hidden->narrow({{0, media.start, media.end - media.start}})->copy_from(runtime, image_.forward(runtime, media));
+        }
         for (size_t i = 0; i < layers_.size(); ++i) {
             const auto &layer = layers_[i];
             auto attention_input = norm(runtime, hidden, layer.input_norm, epsilon_);
             auto attention = attend(runtime, layer, attention_input, positions, fc.kv_cache_vec[i],
-                                    *past, layer.attention.sliding ? window_ : 0, query_heads_, epsilon_);
+                                    *past, layer.attention.sliding ? window_ : 0, query_heads_, epsilon_, vision);
             attention = norm(runtime, attention, layer.post_attention_norm, epsilon_);
             submit<Add>(runtime, hidden, attention, hidden);
 
@@ -261,8 +386,11 @@ private:
     Gemma4UnifiedConfig config_;
     size_t query_heads_{}, context_length_{}, window_{};
     float epsilon_{}, softcap_{};
+    int64_t pad_token_id_{};
+    bool bidirectional_vision_{};
     std::vector<DecoderLayer> layers_;
     Tensor embedding_, final_norm_, embedding_scale_;
+    ImageProjection image_;
 };
 
 std::shared_ptr<config::ModelConfig> create_config(std::shared_ptr<config::ModelConfig> config) {
