@@ -547,6 +547,7 @@ class InferEngine(_infinilm.InferEngine):
         top_k=None,
         top_p=None,
         nsa_owner_snapshot=None,
+        media_inputs=None,
     ):
         try:
             output = super().forward(
@@ -570,6 +571,7 @@ class InferEngine(_infinilm.InferEngine):
                     top_k=top_k,
                     top_p=top_p,
                     nsa_owner_snapshot=nsa_owner_snapshot,
+                    media_inputs=media_inputs,
                 )
             )
             return {

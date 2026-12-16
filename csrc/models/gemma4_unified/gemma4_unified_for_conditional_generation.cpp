@@ -99,6 +99,19 @@ struct ImageProjection {
     }
 };
 
+struct AudioProjection {
+    Tensor weight, unit_norm;
+    float epsilon{};
+
+    Tensor forward(Runtime &runtime, const InfinilmModel::MediaInput &media) const {
+        auto frames = media_bf16(runtime, media.values);
+        if (media.positions || frames->size(1) != weight->size(1)) {
+            throw std::invalid_argument("Gemma4Unified audio frames have invalid width or positions");
+        }
+        return linear(runtime, norm(runtime, frames, unit_norm, epsilon), weight);
+    }
+};
+
 struct VisionMask {
     std::vector<std::pair<size_t, size_t>> spans;
     Tensor block_ids;
@@ -228,6 +241,10 @@ public:
             image_output_norm,
             config_.json().at("vision_config").at("rms_norm_eps").get<float>(),
         };
+        auto audio_weight = weight("model.embed_audio.embedding_projection.weight");
+        auto audio_norm = Tensor::empty(runtime, {audio_weight->size(1)}, bf16);
+        submit<Fill>(runtime, audio_norm, 1.0, audio_norm);
+        audio_ = {audio_weight, audio_norm, config_.json().at("audio_config").at("rms_norm_eps").get<float>()};
         embedding_scale_ = Tensor::empty(runtime, {1}, bf16);
         submit<Fill>(runtime, embedding_scale_, std::sqrt(static_cast<double>(config_.hidden_size())), embedding_scale_);
 
@@ -295,7 +312,7 @@ public:
             || !input.input_ids || !input.position_ids || input.pixel_values || input.image_bound
             || input.tgt_sizes || input.image_grid_thw || input.visual_token_ranges
             || fc.kv_cache_vec.size() != layers_.size()) {
-            throw std::invalid_argument("Gemma4Unified requires eager MetaX text inputs, position IDs and a static cache");
+            throw std::invalid_argument("Gemma4Unified requires eager MetaX inputs, position IDs and a static cache");
         }
         const auto &ids = *input.input_ids;
         const auto &positions = *input.position_ids;
@@ -325,15 +342,16 @@ public:
             text_ids->copy_from(runtime, ids->view({tokens}));
             size_t previous_end = 0;
             for (const auto &media : input.media_inputs) {
-                if (media.modality != "image" || media.start < previous_end || media.end > tokens
+                const bool image = media.modality == "image";
+                if ((!image && media.modality != "audio") || media.start < previous_end || media.end > tokens
                     || media.end <= media.start || !media.values || media.values->ndim() != 2
                     || media.end - media.start != media.values->size(0)) {
-                    throw std::invalid_argument("Gemma4Unified image span or media type is invalid");
+                    throw std::invalid_argument("Gemma4Unified media span, values or type are invalid");
                 }
                 previous_end = media.end;
                 auto span_ids = text_ids->narrow({{0, media.start, media.end - media.start}});
                 submit<Fill>(runtime, span_ids, static_cast<double>(pad_token_id_), span_ids);
-                if (bidirectional_vision_) {
+                if (image && bidirectional_vision_) {
                     if (!vision.spans.empty() && vision.spans.back().second == media.start) {
                         vision.spans.back().second = media.end;
                     } else {
@@ -355,7 +373,8 @@ public:
         submit<Embedding>(runtime, text_ids, embedding_, hidden);
         submit<Mul>(runtime, hidden, embedding_scale_, hidden);
         for (const auto &media : input.media_inputs) {
-            hidden->narrow({{0, media.start, media.end - media.start}})->copy_from(runtime, image_.forward(runtime, media));
+            auto projected = media.modality == "image" ? image_.forward(runtime, media) : audio_.forward(runtime, media);
+            hidden->narrow({{0, media.start, media.end - media.start}})->copy_from(runtime, projected);
         }
         for (size_t i = 0; i < layers_.size(); ++i) {
             const auto &layer = layers_[i];
@@ -391,6 +410,7 @@ private:
     std::vector<DecoderLayer> layers_;
     Tensor embedding_, final_norm_, embedding_scale_;
     ImageProjection image_;
+    AudioProjection audio_;
 };
 
 std::shared_ptr<config::ModelConfig> create_config(std::shared_ptr<config::ModelConfig> config) {
