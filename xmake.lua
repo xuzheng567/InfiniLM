@@ -31,6 +31,8 @@ local MUSA_ROOT =
 local TORCH_LIB = os.getenv("TORCH_LIB")
 set_toolchains("gcc")
 
+includes("csrc/models/gemma4_unified/xmake.lua")
+
 -- A build configured with `-m release` does not gain optimization unless the
 -- project selects a mode rule or optimization explicitly. Keep symbols for
 -- runtime diagnostics while optimizing every production target.
@@ -119,6 +121,15 @@ target("infinilm_runtime")
 target_end()
 
 target("_infinilm")
+    if has_config("gemma4-unified-metax") then
+        local maca = os.getenv("MACA_PATH") or "/opt/maca"
+        add_rules("gemma4_unified.metax")
+        add_files("csrc/models/gemma4_unified/gemma4_unified_for_conditional_generation.cpp",
+                  {defines = "INFINILM_GEMMA4_UNIFIED_METAX"})
+        add_files("csrc/models/gemma4_unified/gemma4_unified_metax.maca")
+        add_linkdirs(path.join(maca, "lib"))
+        add_links("mcruntime")
+    end
     if PYBIND11_INCLUDE then
         add_includedirs(PYBIND11_INCLUDE)
         if PYTHON_INCLUDE_DIR then
@@ -144,7 +155,7 @@ target("_infinilm")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
 
-    add_files("csrc/**.cpp|runtime/**.cpp")
+    add_files("csrc/**.cpp|runtime/**.cpp|models/gemma4_unified/gemma4_unified_for_conditional_generation.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
 
     set_installdir("python")

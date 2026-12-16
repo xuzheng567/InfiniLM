@@ -54,6 +54,7 @@ class ConfigTest(ConfigProbeMixin, unittest.TestCase):
             ("text_config.model_type", "gemma4_text"),
             ("text_config.enable_moe_block", True),
             ("text_config.attention_bias", True),
+            ("text_config.final_logit_softcapping", 0.0),
             ("dtype", "float32"),
             ("text_config.hidden_size_per_layer_input", 256),
             ("text_config.layer_types", ["sliding_attention"]),

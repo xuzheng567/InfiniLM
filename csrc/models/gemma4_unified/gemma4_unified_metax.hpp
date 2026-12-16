@@ -1,0 +1,14 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace infinilm::models::gemma4_unified::metax {
+
+int rotate(void *values, const int64_t *positions, size_t tokens, size_t heads,
+           size_t head_dim, size_t rotary_dim, float theta, void *stream);
+int mask(void *scores, size_t rows, size_t query_count, size_t key_count,
+         size_t query_start, size_t key_start, size_t window, void *stream);
+int softcap(void *logits, size_t count, float cap, void *stream);
+
+} // namespace infinilm::models::gemma4_unified::metax

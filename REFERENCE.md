@@ -7,16 +7,32 @@
   https://huggingface.co/google/gemma-4-12B-it/tree/43c9d014b231474fa7212dbb48a762566c2b255d
   Used for config dimensions, layer schedule, exact checkpoint keys/shapes and
   checksums. Weight and tokenizer files are not committed.
-- Transformers reference inspected 2026-12-16:
+- Transformers 5.10.1 was the eager BF16 reference used for C550 text parity.
+  The reference implementation is in
+  `src/transformers/models/gemma4_unified/modeling_gemma4_unified.py` and
+  `src/transformers/modeling_rope_utils.py`.
+  https://github.com/huggingface/transformers/tree/v5.10.1/src/transformers/models/gemma4_unified
+- Transformers main reference inspected during the initial metadata work:
   `src/transformers/models/gemma4_unified/modeling_gemma4_unified.py`,
   https://github.com/huggingface/transformers/blob/main/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py
   Classes: Gemma4UnifiedTextAttention, Gemma4UnifiedTextDecoderLayer,
   Gemma4UnifiedVisionEmbedder, Gemma4UnifiedMultimodalEmbedder.
   Used to identify K/V sharing, normalization, projection and mask semantics.
-  Moving main is not yet a frozen inference reference. Its source snapshot is
-  retained in external session evidence; freeze a reference commit before parity tests.
-- Codex generated the config/schema implementation, native probe and negative
-  tests with user direction. Shell/SSH, Git, Docker, Python, curl, C++17,
+  Its source snapshot is retained in the initial session evidence.
+- The model-local C550 RoPE implementation follows Transformers
+  `apply_rotary_pos_emb` and proportional RoPE with input/output
+  `[tokens, heads, head_dim]` in BF16 and int64 positions. The native attention
+  path composes the same GQA grouping, causal/window masking, scale 1 and
+  softmax as `Gemma4UnifiedTextAttention`. The final logits apply the
+  BF16 `cap * tanh(logits / cap)` sequence from the reference forward.
+  The implementation uses device kernels for these steps without copying
+  reference source or adding public operator APIs.
+- The C550 build used the existing contest MetaX profile as a reference for
+  ABI, include paths, Python dependencies, and operator selection. The text
+  path builds against published InfiniCore `78bdc993` and its pinned
+  RT/CCL/Ops source with the native MetaX provider.
+- Codex developed the config, native text forward, device kernels, probes and
+  parity tests with user direction. Shell/SSH, Git, Docker, Python, curl, C++17,
   repository `scripts/format.py`, clang-format and Ruff were used.
   A manually signed honor code remains a separate submission prerequisite;
   this file does not represent a user signature or final submission.

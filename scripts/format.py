@@ -16,6 +16,7 @@ SUPPORTED_FILES = {
     ".cxx": "c",
     ".cu": "c",
     ".cuh": "c",
+    ".maca": "c",
     ".mlu": "c",
     ".cl": "c",
     ".py": "py",

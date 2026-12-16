@@ -1,0 +1,277 @@
+#ifdef INFINILM_GEMMA4_UNIFIED_METAX
+
+#include "../../execution/submit.hpp"
+#include "../../global_state/forward_context.hpp"
+#include "../../layers/linear/dense.hpp"
+#include "../models_registry.hpp"
+#include "gemma4_unified_checkpoint.hpp"
+#include "gemma4_unified_metax.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <stdexcept>
+
+namespace infinilm::models::gemma4_unified {
+namespace {
+using runtime::DataType;
+using runtime::Device;
+using runtime::Runtime;
+using runtime::Shape;
+using runtime::Tensor;
+using namespace infini::ops;
+
+constexpr auto bf16 = DataType::kBFloat16;
+constexpr auto metax_device = Device::Type::kMetax;
+constexpr size_t query_tile = 128;
+
+void check_launch(int status, const char *operation) {
+    if (status != 0) {
+        throw std::runtime_error(std::string("Gemma4Unified MetaX ") + operation + " failed with error " + std::to_string(status));
+    }
+}
+
+template <class Op, class... Args>
+void submit(Runtime &runtime, const Args &...args) {
+    execution::submit<Op>(runtime, execution::RecordingPolicy::DeviceOnly,
+                          Op::DefaultConfig(metax_device), args...);
+}
+
+Tensor linear(Runtime &runtime, const Tensor &input, const Tensor &weight) {
+    return layers::linear::dense_projection(runtime, input, weight, std::nullopt);
+}
+
+Tensor norm(Runtime &runtime, const Tensor &input, const Tensor &weight, float epsilon) {
+    auto output = Tensor::empty(runtime, input->shape(), bf16);
+    submit<RmsNorm>(runtime, input, weight, epsilon, output);
+    return output;
+}
+
+Tensor gemm(Runtime &runtime, const Tensor &a, const Tensor &b, const Shape &shape, bool transpose_b) {
+    auto output = Tensor::empty(runtime, shape, bf16);
+    submit<Gemm>(runtime, a, b, std::optional<Tensor>{}, std::optional<float>{},
+                 std::optional<float>{}, std::optional<int>{},
+                 std::optional<int>{transpose_b ? 1 : 0}, output);
+    return output;
+}
+
+struct DecoderLayer {
+    AttentionConfig attention;
+    Tensor input_norm, post_attention_norm, pre_mlp_norm, post_mlp_norm;
+    Tensor query, key, value, attention_output, query_norm, key_norm, unit_value_norm;
+    Tensor gate, up, down, scalar;
+};
+
+void rotate(Runtime &runtime, Tensor &values, const Tensor &positions,
+            const AttentionConfig &config) {
+    check_launch(metax::rotate(values->data(), reinterpret_cast<const int64_t *>(positions->data()),
+                               values->size(0), values->size(1), config.head_dim,
+                               config.rotary_dim, static_cast<float>(config.rope_theta), runtime.stream()),
+                 "rotary embedding");
+}
+
+Tensor attend(Runtime &runtime, const DecoderLayer &layer, const Tensor &input,
+              const Tensor &positions, const Tensor &cache, size_t past, size_t window,
+              size_t query_heads, float epsilon) {
+    const auto &config = layer.attention;
+    const size_t tokens = input->size(0);
+    const size_t dim = config.head_dim;
+    const size_t kv_heads = config.kv_heads;
+    const size_t groups = query_heads / kv_heads;
+    auto q_proj = linear(runtime, input, layer.query)->view({tokens, query_heads, dim});
+    auto k_proj = linear(runtime, input, layer.key)->view({tokens, kv_heads, dim});
+    auto v_proj = config.key_equals_value
+                    ? k_proj
+                    : linear(runtime, input, layer.value)->view({tokens, kv_heads, dim});
+    auto query = norm(runtime, q_proj, layer.query_norm, epsilon);
+    auto key = norm(runtime, k_proj, layer.key_norm, epsilon);
+    auto value = norm(runtime, v_proj, layer.unit_value_norm, epsilon);
+    rotate(runtime, query, positions, config);
+    rotate(runtime, key, positions, config);
+
+    auto cached_key = cache->narrow({{0, 0, 1}})->squeeze(0)->squeeze(0);
+    auto cached_value = cache->narrow({{0, 1, 1}})->squeeze(0)->squeeze(0);
+    cached_key->narrow({{1, past, tokens}})->copy_from(runtime, key->permute({1, 0, 2}));
+    cached_value->narrow({{1, past, tokens}})->copy_from(runtime, value->permute({1, 0, 2}));
+
+    auto context = Tensor::empty(runtime, {tokens, query_heads, dim}, bf16);
+    for (size_t start = 0; start < tokens; start += query_tile) {
+        const size_t count = std::min(query_tile, tokens - start);
+        const size_t query_start = past + start;
+        const size_t key_start = window && query_start >= window ? query_start - window + 1 : 0;
+        const size_t key_count = query_start + count - key_start;
+        auto q = query->narrow({{0, start, count}})->permute({1, 0, 2})->contiguous(runtime)->view({kv_heads, groups * count, dim});
+        auto k = cached_key->narrow({{1, key_start, key_count}});
+        auto v = cached_value->narrow({{1, key_start, key_count}});
+        auto scores = gemm(runtime, q, k, {kv_heads, groups * count, key_count}, true);
+        check_launch(metax::mask(scores->data(), query_heads * count, count, key_count,
+                                 query_start, key_start, window, runtime.stream()),
+                     "causal attention mask");
+        auto probabilities = Tensor::empty(runtime, scores->shape(), bf16);
+        submit<Softmax>(runtime, scores, int64_t{-1}, std::optional<DataType>{}, probabilities);
+        auto tile = gemm(runtime, probabilities, v, {kv_heads, groups * count, dim}, false)
+                        ->view({query_heads, count, dim})
+                        ->permute({1, 0, 2});
+        context->narrow({{0, start, count}})->copy_from(runtime, tile);
+    }
+    return linear(runtime, context->view({tokens, query_heads * dim}), layer.attention_output);
+}
+
+class Gemma4UnifiedForConditionalGeneration final : public InfinilmModel {
+public:
+    Gemma4UnifiedForConditionalGeneration(Runtime &runtime, std::shared_ptr<config::ModelConfig> config,
+                                          const engine::distributed::RankInfo &rank,
+                                          backends::AttentionBackend backend, const layers::moe::EPConfig &)
+        : config_(config->get_config_json()) {
+        validate_runtime_construction(config, runtime, rank);
+        if (runtime.device().type() != metax_device || rank.world_size != 1
+            || backend != backends::AttentionBackend::STATIC_ATTN
+            || config->get_kv_quant_scheme() != quantization::KVQuantAlgo::NONE) {
+            throw std::invalid_argument("Gemma4Unified text requires one MetaX device, static attention and BF16 KV");
+        }
+        model_config_ = std::move(config);
+        const auto &text = config_.json().at("text_config");
+        query_heads_ = text.at("num_attention_heads");
+        context_length_ = text.at("max_position_embeddings");
+        window_ = text.at("sliding_window");
+        epsilon_ = text.at("rms_norm_eps");
+        softcap_ = text.at("final_logit_softcapping");
+        for (const auto &[name, shape] : checkpoint_shapes(config_)) {
+            bind_weight(name, weights::Weight(runtime, shape, bf16));
+        }
+        const auto weight = [&](const std::string &name) { return local_weights_.at(name).tensor(); };
+        embedding_ = weight("model.language_model.embed_tokens.weight");
+        final_norm_ = weight("model.language_model.norm.weight");
+        embedding_scale_ = Tensor::empty(runtime, {1}, bf16);
+        submit<Fill>(runtime, embedding_scale_, std::sqrt(static_cast<double>(config_.hidden_size())), embedding_scale_);
+
+        std::map<size_t, Tensor> unit_norm;
+        for (size_t i = 0; i < config_.num_layers(); ++i) {
+            const auto attention = config_.attention(i);
+            auto &ones = unit_norm[attention.head_dim];
+            if (!ones) {
+                ones = Tensor::empty(runtime, {attention.head_dim}, bf16);
+                submit<Fill>(runtime, ones, 1.0, ones);
+            }
+            const auto prefix = "model.language_model.layers." + std::to_string(i) + ".";
+            layers_.push_back({
+                attention,
+                weight(prefix + "input_layernorm.weight"),
+                weight(prefix + "post_attention_layernorm.weight"),
+                weight(prefix + "pre_feedforward_layernorm.weight"),
+                weight(prefix + "post_feedforward_layernorm.weight"),
+                weight(prefix + "self_attn.q_proj.weight"),
+                weight(prefix + "self_attn.k_proj.weight"),
+                attention.key_equals_value ? Tensor{} : weight(prefix + "self_attn.v_proj.weight"),
+                weight(prefix + "self_attn.o_proj.weight"),
+                weight(prefix + "self_attn.q_norm.weight"),
+                weight(prefix + "self_attn.k_norm.weight"),
+                ones,
+                weight(prefix + "mlp.gate_proj.weight"),
+                weight(prefix + "mlp.up_proj.weight"),
+                weight(prefix + "mlp.down_proj.weight"),
+                weight(prefix + "layer_scalar"),
+            });
+        }
+    }
+
+    void reset_cache(const cache::CacheConfig *cache_config, global_state::ForwardContext &fc,
+                     backends::AttentionBackend backend, const engine::distributed::RankInfo &rank) override {
+        auto &runtime = fc.require_runtime();
+        cache::validate_cache_runtime(runtime, rank);
+        cache::validate_backend_cache_config(cache_config, backend);
+        if (!cache_config) {
+            fc.kv_cache_vec.clear();
+            cache_config_.reset();
+            return;
+        }
+        const auto *geometry = dynamic_cast<const cache::StaticKVCacheConfig *>(cache_config);
+        if (!geometry || geometry->max_batch_size() != 1 || geometry->max_cache_len() == 0
+            || geometry->max_cache_len() > context_length_) {
+            throw std::invalid_argument("Gemma4Unified needs an explicit static cache length and batch size 1");
+        }
+        std::vector<Tensor> caches;
+        for (const auto &layer : layers_) {
+            const auto &attn = layer.attention;
+            auto tensor = Tensor::empty(runtime, {2, 1, attn.kv_heads, geometry->max_cache_len(), attn.head_dim}, bf16);
+            runtime.setDeviceMemoryAsync(tensor->data(), 0, tensor->nbytes(), runtime.stream());
+            caches.push_back(std::move(tensor));
+        }
+        auto next_config = cache_config->unique_copy();
+        fc.kv_cache_vec = std::move(caches);
+        cache_config_ = std::move(next_config);
+    }
+
+    Output forward(const Input &input, global_state::ForwardContext &fc) const override {
+        auto &runtime = fc.require_runtime();
+        runtime.assertOwnerThread();
+        if (runtime.device().type() != metax_device || runtime.isGraphRecording()
+            || !input.input_ids || !input.position_ids || input.pixel_values || input.image_bound
+            || input.tgt_sizes || input.image_grid_thw || input.visual_token_ranges
+            || fc.kv_cache_vec.size() != layers_.size()) {
+            throw std::invalid_argument("Gemma4Unified requires eager MetaX text inputs, position IDs and a static cache");
+        }
+        const auto &ids = *input.input_ids;
+        const auto &positions = *input.position_ids;
+        if (!ids || !positions || ids->ndim() != 2 || ids->size(0) != 1 || ids->size(1) == 0
+            || !ids->is_contiguous() || (ids->dtype() != DataType::kInt64 && ids->dtype() != DataType::kInt32)
+            || positions->dtype() != DataType::kInt64 || positions->device() != runtime.device()
+            || positions->numel() != ids->numel() || !positions->is_contiguous()) {
+            throw std::invalid_argument("Gemma4Unified supports one nonempty token sequence with contiguous int64 positions");
+        }
+        const size_t tokens = ids->size(1);
+        const auto past = fc.attn_metadata.first_past_sequence_length;
+        const auto total = fc.attn_metadata.first_total_sequence_length;
+        const size_t capacity = fc.kv_cache_vec.front()->size(3);
+        if (!past || !total || *past > capacity || tokens > capacity - *past
+            || *total != *past + tokens
+            || (fc.attn_metadata.static_decode_host
+                && !fc.attn_metadata.static_decode_host->identity_rows)) {
+            throw std::invalid_argument("Gemma4Unified received invalid static KV metadata");
+        }
+        auto hidden = Tensor::empty(runtime, {tokens, config_.hidden_size()}, bf16);
+        submit<Embedding>(runtime, ids->view({tokens}), embedding_, hidden);
+        submit<Mul>(runtime, hidden, embedding_scale_, hidden);
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            const auto &layer = layers_[i];
+            auto attention_input = norm(runtime, hidden, layer.input_norm, epsilon_);
+            auto attention = attend(runtime, layer, attention_input, positions, fc.kv_cache_vec[i],
+                                    *past, layer.attention.sliding ? window_ : 0, query_heads_, epsilon_);
+            attention = norm(runtime, attention, layer.post_attention_norm, epsilon_);
+            submit<Add>(runtime, hidden, attention, hidden);
+
+            auto mlp_input = norm(runtime, hidden, layer.pre_mlp_norm, epsilon_);
+            auto gate = linear(runtime, mlp_input, layer.gate);
+            auto up = linear(runtime, mlp_input, layer.up);
+            submit<Gelu>(runtime, gate, std::string("tanh"), gate);
+            submit<Mul>(runtime, gate, up, gate);
+            auto mlp = norm(runtime, linear(runtime, gate, layer.down), layer.post_mlp_norm, epsilon_);
+            submit<Add>(runtime, hidden, mlp, hidden);
+            submit<Mul>(runtime, hidden, layer.scalar, hidden);
+        }
+        hidden = norm(runtime, hidden, final_norm_, epsilon_);
+        auto logits_input = input.sample_all_positions ? hidden : hidden->narrow({{0, tokens - 1, 1}});
+        // Use the same allocation as the token embedding for the tied LM head.
+        auto logits = linear(runtime, logits_input, embedding_);
+        check_launch(metax::softcap(logits->data(), logits->numel(), softcap_, runtime.stream()), "logits softcap");
+        return {logits->unsqueeze(0), hidden->unsqueeze(0)};
+    }
+
+private:
+    Gemma4UnifiedConfig config_;
+    size_t query_heads_{}, context_length_{}, window_{};
+    float epsilon_{}, softcap_{};
+    std::vector<DecoderLayer> layers_;
+    Tensor embedding_, final_norm_, embedding_scale_;
+};
+
+std::shared_ptr<config::ModelConfig> create_config(std::shared_ptr<config::ModelConfig> config) {
+    (void)Gemma4UnifiedConfig(config->get_config_json());
+    return config;
+}
+
+INFINILM_REGISTER_EXPLICIT_CAUSAL_LM_MODEL(gemma4_unified, Gemma4UnifiedForConditionalGeneration, create_config);
+} // namespace
+} // namespace infinilm::models::gemma4_unified
+
+#endif
