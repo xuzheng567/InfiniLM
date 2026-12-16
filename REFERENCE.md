@@ -7,11 +7,21 @@
   https://huggingface.co/google/gemma-4-12B-it/tree/43c9d014b231474fa7212dbb48a762566c2b255d
   Used for config dimensions, layer schedule, exact checkpoint keys/shapes and
   checksums. Weight and tokenizer files are not committed.
-- Transformers 5.10.1 was the eager BF16 reference used for C550 text parity.
+- Transformers 5.10.1 was the eager BF16 reference used for C550 text and media parity.
   The reference implementation is in
   `src/transformers/models/gemma4_unified/modeling_gemma4_unified.py` and
   `src/transformers/modeling_rope_utils.py`.
   https://github.com/huggingface/transformers/tree/v5.10.1/src/transformers/models/gemma4_unified
+- The organizer's `gemma4_eval_package` provides 20 text prompts, three images,
+  two audio files, SHA-256 verification and the OpenAI-compatible test scripts.
+  It supplies fixed test inputs and the HTTP acceptance procedure. Transformers
+  supplies the independently generated token IDs and scores. The package's
+  media scripts count request errors. The separate parity harness compares
+  token IDs and hashes the processor's values and positions.
+- The checkpoint's Transformers processor supplies patch and waveform-frame
+  preprocessing. Input audio is decoded with SoundFile 0.13.1, mixed to one
+  channel and resampled with SoXR 0.5.0.post1 in the validation environment.
+  Native MetaX performs the learned projections, normalizations and attention.
 - Transformers main reference inspected during the initial metadata work:
   `src/transformers/models/gemma4_unified/modeling_gemma4_unified.py`,
   https://github.com/huggingface/transformers/blob/main/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py
@@ -31,7 +41,7 @@
   ABI, include paths, Python dependencies, and operator selection. The text
   path builds against published InfiniCore `78bdc993` and its pinned
   RT/CCL/Ops source with the native MetaX provider.
-- Codex developed the config, native text forward, device kernels, probes and
+- Codex developed the config, native text and media forward, device kernels, probes and
   parity tests with user direction. Shell/SSH, Git, Docker, Python, curl, C++17,
   repository `scripts/format.py`, clang-format and Ruff were used.
   A manually signed honor code remains a separate submission prerequisite;
