@@ -36,12 +36,16 @@ Gemma4UnifiedConfig::Gemma4UnifiedConfig(const nlohmann::json &config) : config_
     require(text.at("layer_types").size() == layers, "layer_types length differs from layer count");
     require(text.at("hidden_activation") == "gelu_pytorch_tanh", "unsupported activation");
     require(config.at("tie_word_embeddings").get<bool>() && text.at("tie_word_embeddings").get<bool>(), "expected tied embeddings");
-    require(text.at("rms_norm_eps").get<double>() > 0, "RMS epsilon must be positive");
+    const auto epsilon = text.at("rms_norm_eps").get<float>();
+    const auto softcap = text.at("final_logit_softcapping").get<float>();
+    require(std::isfinite(epsilon) && epsilon > 0, "RMS epsilon must be finite and positive");
+    require(std::isfinite(softcap) && softcap > 0, "logit softcap must be finite and positive");
     for (size_t i = 0; i < layers; ++i) {
         const std::string type = text.at("layer_types").at(i);
         require(type == "sliding_attention" || type == "full_attention", "unknown attention type");
         const bool sliding = type == "sliding_attention";
         const size_t dim = positive(text, sliding ? "head_dim" : "global_head_dim");
+        require(dim % 2 == 0, "head dimension must be even");
         const size_t kv = positive(text, sliding ? "num_key_value_heads" : "num_global_key_value_heads");
         require(heads % kv == 0, "query heads must be divisible by KV heads");
         const auto &rope = text.at("rope_parameters").at(type);
