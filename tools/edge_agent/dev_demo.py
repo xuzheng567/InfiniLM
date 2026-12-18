@@ -44,6 +44,7 @@ def main():
         "import runpy\n"
         "f=runpy.run_path('app.py')['aggregate']\n"
         "for n in [-7,-1,0,1,2,100,10000]:\n"
+        "    assert type(f(n)) is int, f'Wrong output type for n={n}'\n"
         "    assert f(n)==8*sum(range(n)), f'Wrong answer for n={n}'\n",
         encoding="utf-8",
     )
