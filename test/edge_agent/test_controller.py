@@ -53,10 +53,16 @@ class ControllerTests(unittest.TestCase):
         self.workspace = Workspace(self.root, ["app.py", "new.py"])
         self.journal = Journal(Path(self.temp.name) / "evidence")
         self.config = {
-            "build": [sys.executable, "-c", "import app"],
-            "correctness": [sys.executable, "-c", "import app; assert app.correct"],
+            "build": [sys.executable, "-B", "-c", "import app"],
+            "correctness": [
+                sys.executable,
+                "-B",
+                "-c",
+                "import app; assert app.correct",
+            ],
             "benchmark": [
                 sys.executable,
+                "-B",
                 "-c",
                 "import app,json; print(json.dumps({'ms':app.latency}))",
             ],
@@ -114,6 +120,33 @@ class ControllerTests(unittest.TestCase):
         self.assertIn("latency = 100", (self.root / "app.py").read_text())
         events = (self.journal.output / "events.jsonl").read_text()
         self.assertIn("correctness failed", events)
+
+    def test_early_finish_rejected_until_search_gate(self):
+        self.config["min_candidates_before_finish"] = 2
+        result = self.run_actions(
+            [
+                {
+                    "action": "write",
+                    "path": "app.py",
+                    "content": "correct = True\nlatency = 99\n",
+                },
+                {"action": "evaluate", "hypothesis": "Insufficient gain."},
+                {"action": "finish", "summary": "Too early."},
+                {
+                    "action": "write",
+                    "path": "app.py",
+                    "content": "correct = True\nlatency = 50\n",
+                },
+                {"action": "evaluate", "hypothesis": "A materially better candidate."},
+                {"action": "finish", "summary": "Validated."},
+            ]
+        )
+        self.assertEqual(result["accepted_count"], 1)
+        self.assertEqual(result["best"]["median"], 50)
+        self.assertIn(
+            "try a different hypothesis",
+            (self.journal.output / "agent.log").read_text(),
+        )
 
     def test_budget_discards_unvalidated_new_file(self):
         self.run_actions(
