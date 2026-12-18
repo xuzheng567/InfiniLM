@@ -43,7 +43,10 @@ Tensor linear(Runtime &runtime, const Tensor &input, const Tensor &weight) {
 
 Tensor norm(Runtime &runtime, const Tensor &input, const Tensor &weight, float epsilon) {
     auto output = Tensor::empty(runtime, input->shape(), bf16);
-    submit<RmsNorm>(runtime, input, weight, epsilon, output);
+    const size_t width = input->shape().back();
+    check_launch(metax::rms_norm(input->data(), weight->data(), output->data(),
+                                input->numel() / width, width, epsilon, runtime.stream()),
+                 "RMS normalization");
     return output;
 }
 

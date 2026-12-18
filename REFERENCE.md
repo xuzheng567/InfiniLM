@@ -55,6 +55,10 @@
   using MetaX BLAS FP32 accumulation and device-side bias addition before
   the BF16 conversion. Codex isolated both differences on C500 with
   identical token prefixes and independent tensor readbacks.
+- Gemma4 Unified RMSNorm applies the FP32 inverse RMS before the FP32
+  weight and converts the result to BF16. RoPE multiplies the position
+  by the computed FP32 inverse frequency before the sine and cosine,
+  following Gemma4UnifiedTextRotaryEmbedding.
 - Codex developed the config, native text and media forward, device kernels, probes and
   parity tests with user direction. Shell/SSH, Git, Docker, Python, curl, C++17,
   repository `scripts/format.py`, clang-format and Ruff were used.
