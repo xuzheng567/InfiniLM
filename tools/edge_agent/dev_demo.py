@@ -70,6 +70,7 @@ def main():
         "repetitions": 3,
         "min_improvement": 0.05,
         "timeout_seconds": 30,
+        "min_candidates_before_finish": 2,
     }
     (root / "evaluator.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     (root / "task.md").write_text(
