@@ -10,6 +10,7 @@ python/infinilm/lib/*.so
 .vscode/
 
 *.sh
+!run_agent.sh
 model_weight/
 
 # Python
