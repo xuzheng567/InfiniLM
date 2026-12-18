@@ -49,6 +49,12 @@
   `src/native/cuda/ops/add/kernel.cuh` and `src/native/cuda/ops/mul/kernel.cuh`.
   It preserves the BF16 sum before multiplication by the checkpoint layer
   scalar. Codex implemented and validated the C550 kernel.
+- The model-local attention softmax follows the FP32 normalization and
+  BF16 output conversion in Transformers 5.10.1's eager attention.
+  The image patch projection follows its linear layer's rounding order
+  using MetaX BLAS FP32 accumulation and device-side bias addition before
+  the BF16 conversion. Codex isolated both differences on C500 with
+  identical token prefixes and independent tensor readbacks.
 - Codex developed the config, native text and media forward, device kernels, probes and
   parity tests with user direction. Shell/SSH, Git, Docker, Python, curl, C++17,
   repository `scripts/format.py`, clang-format and Ruff were used.

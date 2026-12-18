@@ -88,7 +88,16 @@ struct ImageProjection {
             throw std::invalid_argument("Gemma4Unified positions must be int64 XY pairs on the MetaX device");
         }
         auto hidden = layer_norm(runtime, pixels, patch_norm_weight, patch_norm_bias);
-        hidden = layers::linear::dense_projection(runtime, hidden, patch_weight, patch_bias);
+        // Match the reference linear's single BF16 rounding after adding the bias.
+        const Shape projected_shape{hidden->size(0), patch_weight->size(0)};
+        auto patch_product = Tensor::empty(runtime, projected_shape, DataType::kFloat32);
+        auto patch_output = Tensor::empty(runtime, projected_shape, bf16);
+        check_launch(metax::project_image_patches(hidden->data(), patch_weight->data(), patch_bias->data(),
+                                                 reinterpret_cast<float *>(patch_product->data()),
+                                                 patch_output->data(), hidden->size(0), hidden->size(1),
+                                                 patch_output->size(1), runtime.stream()),
+                     "image patch projection");
+        hidden = std::move(patch_output);
         hidden = layer_norm(runtime, hidden, embed_norm_weight, embed_norm_bias);
         check_launch(metax::add_image_positions(hidden->data(), reinterpret_cast<const int64_t *>(xy->data()),
                                                 position_table->data(), hidden->size(0), hidden->size(1),
@@ -187,7 +196,9 @@ Tensor attend(Runtime &runtime, const DecoderLayer &layer, const Tensor &input,
                                  runtime.stream()),
                      "causal attention mask");
         auto probabilities = Tensor::empty(runtime, scores->shape(), bf16);
-        submit<Softmax>(runtime, scores, int64_t{-1}, std::optional<DataType>{}, probabilities);
+        check_launch(metax::attention_softmax(scores->data(), probabilities->data(),
+                                              query_heads * count, key_count, runtime.stream()),
+                     "attention softmax");
         auto tile = gemm(runtime, probabilities, v, {kv_heads, groups * count, dim}, false)
                         ->view({query_heads, count, dim})
                         ->permute({1, 0, 2});

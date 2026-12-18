@@ -128,7 +128,7 @@ target("_infinilm")
                   {defines = "INFINILM_GEMMA4_UNIFIED_METAX"})
         add_files("csrc/models/gemma4_unified/gemma4_unified_metax.maca")
         add_linkdirs(path.join(maca, "lib"))
-        add_links("mcruntime")
+        add_links("mcruntime", "mcblas")
     end
     if PYBIND11_INCLUDE then
         add_includedirs(PYBIND11_INCLUDE)

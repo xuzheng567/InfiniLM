@@ -1,12 +1,25 @@
 #include "gemma4_unified_metax.hpp"
 
+#include <cub/block/block_reduce.cuh>
 #include <cuda_bf16.h>
 #include <maca.h>
+#include <mcblas/mcblas.h>
 
 namespace infinilm::models::gemma4_unified::metax {
 namespace {
 constexpr unsigned threads = 256;
 using BF16 = __maca_bfloat16;
+
+struct BlasHandle {
+    mcblasHandle_t value{};
+    const mcblasStatus_t status = mcblasCreate(&value);
+
+    ~BlasHandle() {
+        if (value) {
+            mcblasDestroy(value);
+        }
+    }
+};
 
 __device__ float round_bf16(float value) {
     return __bfloat162float(__float2bfloat16(value));
@@ -49,10 +62,55 @@ __global__ void mask_kernel(BF16 *scores, size_t count, size_t query_count, size
     }
 }
 
+struct Max {
+    __device__ float operator()(float lhs, float rhs) const { return fmaxf(lhs, rhs); }
+};
+
+__global__ void attention_softmax_kernel(const BF16 *scores, BF16 *probabilities, size_t columns) {
+    using Reduction = cub::BlockReduce<float, threads>;
+    __shared__ Reduction::TempStorage scratch;
+    __shared__ float row_max;
+    __shared__ float row_sum;
+    const size_t offset = static_cast<size_t>(blockIdx.x) * columns;
+    float local_max = -__builtin_inff();
+    for (size_t col = threadIdx.x; col < columns; col += blockDim.x) {
+        local_max = fmaxf(local_max, __bfloat162float(scores[offset + col]));
+    }
+    const float maximum = Reduction(scratch).Reduce(local_max, Max{});
+    if (threadIdx.x == 0) {
+        row_max = maximum;
+    }
+    __syncthreads();
+
+    float local_sum = 0.0f;
+    for (size_t col = threadIdx.x; col < columns; col += blockDim.x) {
+        local_sum += expf(__bfloat162float(scores[offset + col]) - row_max);
+    }
+    const float sum = Reduction(scratch).Sum(local_sum);
+    if (threadIdx.x == 0) {
+        row_sum = sum;
+    }
+    __syncthreads();
+
+    // Round the normalized probability once, as in eager FP32 softmax.
+    for (size_t col = threadIdx.x; col < columns; col += blockDim.x) {
+        const float exponential = expf(__bfloat162float(scores[offset + col]) - row_max);
+        probabilities[offset + col] = __float2bfloat16(exponential / row_sum);
+    }
+}
+
 __global__ void cast_kernel(const float *values, BF16 *output, size_t count) {
     const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index < count) {
         output[index] = __float2bfloat16(values[index]);
+    }
+}
+
+__global__ void projection_bias_kernel(const float *values, const BF16 *bias, BF16 *output,
+                                       size_t count, size_t width) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < count) {
+        output[index] = __float2bfloat16(values[index] + __bfloat162float(bias[index % width]));
     }
 }
 
@@ -129,6 +187,44 @@ int mask(void *scores, size_t rows, size_t query_count, size_t key_count,
 int cast_to_bf16(const float *values, void *output, size_t count, void *stream) {
     cast_kernel<<<blocks(count), threads, 0, static_cast<mcStream_t>(stream)>>>(
         values, static_cast<BF16 *>(output), count);
+    return mcGetLastError();
+}
+
+int attention_softmax(const void *scores, void *probabilities, size_t rows,
+                      size_t columns, void *stream) {
+    attention_softmax_kernel<<<rows, threads, 0, static_cast<mcStream_t>(stream)>>>(
+        static_cast<const BF16 *>(scores), static_cast<BF16 *>(probabilities), columns);
+    return mcGetLastError();
+}
+
+int project_image_patches(const void *patches, const void *weight, const void *bias,
+                          float *product, void *output, size_t rows, size_t input_width,
+                          size_t output_width, void *stream) {
+    thread_local BlasHandle handle;
+    if (handle.status != MCBLAS_STATUS_SUCCESS) {
+        return handle.status;
+    }
+    const auto native_stream = static_cast<mcStream_t>(stream);
+    auto status = mcblasSetStream(handle.value, native_stream);
+    if (status != MCBLAS_STATUS_SUCCESS) {
+        return status;
+    }
+    const auto m = static_cast<int>(rows);
+    const auto n = static_cast<int>(output_width);
+    const auto k = static_cast<int>(input_width);
+    constexpr float alpha = 1.0f;
+    constexpr float beta = 0.0f;
+    // Column-major BLAS views the row-major output as [output_width, rows].
+    status = mcblasGemmEx(handle.value, MCBLAS_OP_T, MCBLAS_OP_N, n, m, k, &alpha,
+                          weight, MACA_R_16BF, k, patches, MACA_R_16BF, k,
+                          &beta, product, MACA_R_32F, n, MCBLAS_COMPUTE_32F,
+                          MCBLAS_GEMM_DEFAULT);
+    if (status != MCBLAS_STATUS_SUCCESS) {
+        return status;
+    }
+    const size_t count = rows * output_width;
+    projection_bias_kernel<<<blocks(count), threads, 0, native_stream>>>(
+        product, static_cast<const BF16 *>(bias), static_cast<BF16 *>(output), count, output_width);
     return mcGetLastError();
 }
 
