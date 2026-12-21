@@ -1164,21 +1164,6 @@ def _is_qwen_offset_norm(key):
 
 
 def _offset_qwen_norm_weight(tensor):
-    if isinstance(tensor, infinicore.Tensor) and tensor.device.type == "cpu":
-        import ctypes
-        import numpy as np
-
-        if tensor.dtype == infinicore.bfloat16:
-            raw = np.empty(tensor.shape, dtype=np.uint16)
-            ctypes.memmove(raw.ctypes.data, tensor.data_ptr(), raw.nbytes)
-            values = (raw.astype(np.uint32) << 16).view(np.float32) + np.float32(1)
-            bits = values.view(np.uint32)
-            shifted = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
-        else:
-            values = tensor.to_numpy()
-            shifted = values + np.array(1, dtype=values.dtype)
-        return infinicore.from_blob(shifted.ctypes.data, tensor.shape,
-            dtype=tensor.dtype, device="cpu", owner=shifted)
     one = (
         infinicore.ones(tensor.shape, dtype=tensor.dtype, device="cpu")
         if isinstance(tensor, infinicore.Tensor)
