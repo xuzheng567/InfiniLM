@@ -23,6 +23,10 @@ std::shared_ptr<infinilm::config::ModelConfig> prepare_qwen3_5_model_config(std:
                 config_json[it.key()] = it.value();
             }
         }
+        // Text RoPE overrides generic defaults serialized on the VL wrapper.
+        if (text_config_json.contains("rope_parameters")) {
+            config_json["rope_parameters"] = text_config_json["rope_parameters"];
+        }
         if (!config_json.contains("dtype") && config_json.contains("torch_dtype")) {
             config_json["dtype"] = config_json["torch_dtype"];
         }

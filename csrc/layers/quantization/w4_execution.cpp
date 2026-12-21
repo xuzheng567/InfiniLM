@@ -38,8 +38,13 @@ std::shared_ptr<const W4Execution> W4Execution::prepare(Runtime &runtime, const 
                 "MetaX initial GPTQ binding does not support row tensor parallelism");
         std::vector<int32_t> ids(meta.k);
         auto index = w4_detail::contiguous(runtime, raw.at("g_idx"));
-        runtime.memcpyD2H(ids.data(), index->data(), ids.size() * sizeof(int32_t));
-        runtime.syncStream();
+        try {
+            runtime.memcpyD2H(ids.data(), index->data(), ids.size() * sizeof(int32_t));
+            runtime.syncStream();
+        } catch (...) {
+            w4_detail::drain_or_terminate(runtime);
+            throw;
+        }
         for (size_t i = 0; i < ids.size(); ++i)
             require(ids[i] == int32_t(meta.group == -1 ? 0 : i / meta.group),
                     "MetaX initial GPTQ binding requires canonical local g_idx");
