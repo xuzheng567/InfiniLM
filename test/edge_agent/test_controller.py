@@ -161,6 +161,49 @@ class ControllerTests(unittest.TestCase):
         )
         self.assertFalse((self.root / "new.py").exists())
 
+    def test_line_endings_only_skip_expensive_candidate_evaluation(self):
+        original = (self.root / "app.py").read_bytes()
+        result = self.run_actions(
+            [
+                {
+                    "action": "write",
+                    "path": "app.py",
+                    "content": "correct = True\r\nlatency = 100\r\n",
+                },
+                {"action": "evaluate", "hypothesis": "An unchanged rewrite."},
+                {"action": "finish", "summary": "No improvement."},
+            ],
+            max_steps=3,
+        )
+        self.assertEqual(result["accepted_count"], 0)
+        self.assertEqual((self.root / "app.py").read_bytes(), original)
+        self.assertFalse(list(self.journal.output.glob("002*")))
+        self.assertIn(
+            "Make substantive source edits",
+            (self.journal.output / "events.jsonl").read_text(),
+        )
+
+    def test_return_to_baseline_skips_candidate_evaluation(self):
+        original = (self.root / "app.py").read_bytes()
+        self.run_actions(
+            [
+                {
+                    "action": "write",
+                    "path": "app.py",
+                    "content": "correct = True\nlatency = 50\n",
+                },
+                {
+                    "action": "write",
+                    "path": "app.py",
+                    "content": "correct = True\nlatency = 100\n",
+                },
+                {"action": "evaluate", "hypothesis": "Reverted before testing."},
+            ],
+            max_steps=3,
+        )
+        self.assertEqual((self.root / "app.py").read_bytes(), original)
+        self.assertFalse(list(self.journal.output.glob("002*")))
+
     def test_nonfinite_metric_rejected(self):
         result = self.run_actions(
             [

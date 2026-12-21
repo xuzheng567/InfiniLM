@@ -89,6 +89,16 @@ class Workspace:
                 p.write_bytes(self.best[p])
         self.pending.clear()
 
+    def has_source_changes(self):
+        # read_text exposes universal newlines to the model. Rewriting that
+        # identical text must not consume a costly build/model-test round.
+        return any(
+            self.best[p] is None
+            or p.read_bytes().replace(b"\r\n", b"\n")
+            != self.best[p].replace(b"\r\n", b"\n")
+            for p in self.pending
+        )
+
 
 class Evaluator:
     def __init__(self, workspace, config, journal):
@@ -242,6 +252,12 @@ def run_loop(
                 elif name == "evaluate":
                     if not workspace.pending:
                         raise ValueError("No source edits to evaluate.")
+                    if not workspace.has_source_changes():
+                        workspace.settle(False)
+                        raise ValueError(
+                            "Only identical content or line endings changed. "
+                            "Make substantive source edits before evaluating."
+                        )
                     journal.emit("hypothesis", text=action["hypothesis"])
                     diff = subprocess.check_output(
                         ["git", "diff", "--binary"], cwd=workspace.root
