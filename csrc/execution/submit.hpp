@@ -9,8 +9,10 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <type_traits>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -156,7 +158,11 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     const auto views = std::make_tuple(detail::view(args)...);
     if (!runtime.isGraphRecording()) {
         detail::RuntimeWorkspaceHandle handle{runtime};
-        std::apply([&](const auto &...values) { OpsKey::Call(handle, config, values...); }, views);
+        try {
+            std::apply([&](const auto &...values) { OpsKey::Call(handle, config, values...); }, views);
+        } catch (const std::invalid_argument &error) {
+            throw std::invalid_argument(std::string(typeid(OpsKey).name()) + ": " + error.what());
+        }
         return;
     }
 
