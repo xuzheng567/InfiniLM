@@ -87,7 +87,9 @@ w4_detail::Metadata w4_detail::validate_metadata(Runtime &runtime, const ParamsM
     require(split_dim >= -1 && split_dim <= 1, "W4 binding split dimension is invalid");
     require(runtime.graphCaptureState() == infinilm::execution::graph::GraphManager::CaptureState::kInactive,
             "W4 checkpoint preparation requires inactive graph state");
-    require(runtime.device().type() == infinilm::runtime::Device::Type::kNvidia, "W4 Marlin requires NVIDIA; no fallback");
+    require(runtime.device().type() == infinilm::runtime::Device::Type::kNvidia ||
+                runtime.device().type() == infinilm::runtime::Device::Type::kMetax,
+            "W4 requires a qualified NVIDIA or MetaX binding");
     require(config.is_object(), "W4 config must be an object");
     const auto method = config.at("quant_method").get<std::string>();
     const int scheme = method == "awq" ? 0 : method == "gptq" ? 1

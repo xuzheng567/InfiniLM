@@ -1,0 +1,47 @@
+#include <mcr/mc_runtime.h>
+#include <common/maca_fp16.h>
+#include <cstdint>
+
+// Historical GPTQ stores zero_point - 1 in each packed zero nibble.
+__global__ void gptq_reference(const half *a, const uint32_t *w,
+                              const uint32_t *z, const half *s, const half *bias,
+                              half *out, int k, int n, int group, float alpha) {
+    const int col = blockIdx.x * 32 + threadIdx.x;
+    const int row = blockIdx.y;
+    float acc = 0;
+    if (col < n) {
+        for (int p = threadIdx.y; p < k / 8; p += 8) {
+            const uint32_t packed = w[p * n + col];
+            const int g = p * 8 / group;
+            const float scale = __half2float(s[g * n + col]);
+            const int zero = ((z[g * (n / 8) + col / 8] >> (4 * (col % 8))) & 15) + 1;
+            for (int b = 0; b < 8; ++b) {
+                acc += __half2float(a[row * k + p * 8 + b]) *
+                       (int((packed >> (4 * b)) & 15) - zero) * scale;
+            }
+        }
+    }
+    __shared__ float sums[8][32];
+    sums[threadIdx.y][threadIdx.x] = acc;
+    __syncthreads();
+    if (threadIdx.y == 0 && col < n) {
+        float total = 0;
+        for (int i = 0; i < 8; ++i) total += sums[i][threadIdx.x];
+        out[row * n + col] = __float2half(total * alpha +
+            (bias ? __half2float(bias[col]) : 0.f));
+    }
+}
+
+extern "C" int infinilm_metax_gptq_v1(
+    const void *a, const void *w, const void *z, const void *s,
+    const void *bias, void *out, int m, int k, int n, int group,
+    float alpha, void *stream) {
+    if (m <= 0 || k <= 0 || n <= 0 || k % 8 || n % 8 || group <= 0 || group % 8 || k % group)
+        return -1;
+    gptq_reference<<<dim3((n + 31) / 32, m), dim3(32, 8), 0,
+                     reinterpret_cast<mcStream_t>(stream)>>>(
+        static_cast<const half *>(a), static_cast<const uint32_t *>(w),
+        static_cast<const uint32_t *>(z), static_cast<const half *>(s),
+        static_cast<const half *>(bias), static_cast<half *>(out), k, n, group, alpha);
+    return int(mcGetLastError());
+}
