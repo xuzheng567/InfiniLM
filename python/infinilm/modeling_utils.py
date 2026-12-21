@@ -915,6 +915,36 @@ def _remap_qwen3_5(state_dict, config, *, defer_tie=False):
     for key, tensor in state_dict.items():
         if _is_qwen_offset_norm(key):
             state_dict[key] = _offset_qwen_norm_weight(tensor)
+        elif ".linear_attn.in_proj_qkv." in key and key.rsplit(".", 1)[-1] in (
+            "qweight", "qzeros", "scales", "g_idx"
+        ):
+            quant = config.get("quantization_config") or llm_config.get("quantization_config", {})
+            if quant.get("quant_method") != "gptq" or quant.get("bits") != 4:
+                raise ValueError("Qwen3.5 packed QKV remap requires GPTQ 4-bit packing")
+            prefix, suffix = key.rsplit("in_proj_qkv.", 1)
+            value_dim = llm_config["linear_value_head_dim"] * llm_config["linear_num_value_heads"]
+            if key_dim % 8 or value_dim % 8:
+                raise ValueError("GPTQ QKV output boundaries must align to 8 columns")
+            for name, start, size in (
+                ("q", 0, key_dim), ("k", key_dim, key_dim),
+                ("v", key_dim * 2, value_dim),
+            ):
+                output_key = prefix + f"in_proj_{name}.{suffix}"
+                if output_key in state_dict or output_key in to_add:
+                    raise ValueError(f"GPTQ QKV remap collision: {output_key}")
+                # GPTQ packs K in qweight and N in qzeros. g_idx indexes K,
+                # so every output projection shares the original index table.
+                if suffix == "g_idx":
+                    if tensor.ndim != 1:
+                        raise ValueError("GPTQ QKV g_idx must be one-dimensional")
+                    part = tensor
+                else:
+                    factor = 8 if suffix == "qzeros" else 1
+                    if tensor.ndim != 2 or tensor.shape[1] != (key_dim * 2 + value_dim) // factor:
+                        raise ValueError(f"GPTQ QKV has invalid output shape: {key}")
+                    part = tensor.narrow(1, start // factor, size // factor).contiguous()
+                to_add[output_key] = part
+            to_drop.append(key)
         elif key.endswith("linear_attn.in_proj_qkv.weight"):
             prefix = key[: -len("in_proj_qkv.weight")]
             if tensor.ndim < 2:
