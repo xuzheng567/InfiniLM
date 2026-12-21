@@ -5,7 +5,10 @@
 #include "w4_marlin_adapter.hpp"
 #include <stdexcept>
 #include <cstdlib>
+#include <infini/rt/device_guard.h>
+#ifndef _WIN32
 #include <dlfcn.h>
+#endif
 
 namespace infinilm::quantization {
 using infinilm::runtime::Runtime;
@@ -84,6 +87,10 @@ Tensor W4Execution::forward(Runtime &runtime, const Tensor &input, bool has_bias
             using Kernel = int (*)(const void *, const void *, const void *, const void *, const void *,
                                    void *, int, int, int, int, float, void *);
             static const Kernel kernel = [] {
+#ifdef _WIN32
+                throw std::runtime_error("MetaX GPTQ plugin requires a POSIX runtime");
+                return Kernel{};
+#else
                 const auto *path = std::getenv("INFINILM_METAX_GPTQ_LIBRARY");
                 if (!path) throw std::runtime_error("INFINILM_METAX_GPTQ_LIBRARY is required");
                 void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -91,10 +98,12 @@ Tensor W4Execution::forward(Runtime &runtime, const Tensor &input, bool has_bias
                 auto fn = reinterpret_cast<Kernel>(dlsym(library, "infinilm_metax_gptq_v1"));
                 if (!fn) throw std::runtime_error("MetaX GPTQ plugin ABI is missing");
                 return fn;
+#endif
             }();
             require(m && m <= INT32_MAX && k_ <= INT32_MAX && n_ <= INT32_MAX &&
                         m <= INT32_MAX / k_ && m <= INT32_MAX / n_ &&
                         k_ / 8 <= INT32_MAX / n_, "MetaX GPTQ shape overflow");
+            infini::rt::DeviceGuard device_guard{runtime.device().type(), runtime.device().index()};
             const int status = kernel(a->data(), weight_->data(), zeros_->data(), scales_->data(),
                 has_bias ? bias_->data() : nullptr, output->data(), int(m), int(k_), int(n_),
                 group_ == -1 ? int(k_) : group_, alpha, reinterpret_cast<void *>(runtime.stream()));
