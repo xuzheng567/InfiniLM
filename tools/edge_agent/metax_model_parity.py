@@ -61,33 +61,37 @@ def main():
         "cases": [],
     }
     print("MODEL_READY", flush=True)
-    for round_index in range(args.rounds):
-        for case in reference["runs"][0]["entries"]:
-            prompt = tokenizer.decode(
-                case["prompt_token_ids"], skip_special_tokens=False
-            )
-            start = time.monotonic()
-            output = llm.generate(
-                prompts=[prompt],
-                use_tqdm=False,
-                sampling_params=SamplingParams(
-                    temperature=0, top_k=1, top_p=1, max_tokens=8
-                ),
-            )[0]
-            actual = list(output.outputs[0].token_ids)
-            row = {
-                "round": round_index,
-                "expected": case["token_ids"],
-                "actual": actual,
-                "prompt_tokens": len(case["prompt_token_ids"]),
-                "prompt_match": list(output.prompt_token_ids)
-                == case["prompt_token_ids"],
-                "seconds": time.monotonic() - start,
-            }
-            row["match"] = row["prompt_match"] and actual == row["expected"]
-            result["cases"].append(row)
-            args.output.write_text(json.dumps(result, indent=2))
-            print("CASE", json.dumps(row), flush=True)
+    try:
+        for round_index in range(args.rounds):
+            for case in reference["runs"][0]["entries"]:
+                prompt = tokenizer.decode(
+                    case["prompt_token_ids"], skip_special_tokens=False
+                )
+                start = time.monotonic()
+                output = llm.generate(
+                    prompts=[prompt],
+                    use_tqdm=False,
+                    sampling_params=SamplingParams(
+                        temperature=0, top_k=1, top_p=1, max_tokens=8
+                    ),
+                )[0]
+                actual = list(output.outputs[0].token_ids)
+                row = {
+                    "round": round_index,
+                    "expected": case["token_ids"],
+                    "actual": actual,
+                    "prompt_tokens": len(case["prompt_token_ids"]),
+                    "prompt_match": list(output.prompt_token_ids)
+                    == case["prompt_token_ids"],
+                    "seconds": time.monotonic() - start,
+                }
+                row["match"] = row["prompt_match"] and actual == row["expected"]
+                result["cases"].append(row)
+                args.output.write_text(json.dumps(result, indent=2))
+                print("CASE", json.dumps(row), flush=True)
+    finally:
+        llm.close()
+    print("ENGINE_CLOSED", flush=True)
     result["correct"] = bool(result["cases"]) and all(
         row["match"] for row in result["cases"]
     )
