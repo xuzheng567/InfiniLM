@@ -238,7 +238,12 @@ Qwen3NextGatedDeltaNet::Qwen3NextGatedDeltaNet(
             linear_num_key_heads, linear_num_key_heads, linear_num_value_heads, false, false, false,
             "in_proj_q", "in_proj_k", "in_proj_v", register_fn, quantization_method, dtype, rank_info);
         in_proj_z_ = std::make_shared<layers::linear::ColumnParallelLinear>(
-            runtime, hidden_size, value_dim, false, dtype, tp_rank, tp_size);
+            runtime, hidden_size, value_dim,
+            (quantization_method->get_quant_scheme() == infinilm::quantization::QuantScheme::GPTQ_W4A16 ||
+             quantization_method->get_quant_scheme() == infinilm::quantization::QuantScheme::AWQ_W4A16)
+                ? quantization_method
+                : std::make_shared<infinilm::quantization::NoneQuantization>(),
+            false, dtype, tp_rank, tp_size);
         this->bind_child("in_proj_z", in_proj_z_);
         in_proj_a_ = std::make_shared<layers::linear::ColumnParallelLinear>(
             runtime, hidden_size, linear_num_value_heads, false, dtype, tp_rank, tp_size);

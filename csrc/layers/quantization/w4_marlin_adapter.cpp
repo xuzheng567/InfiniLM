@@ -140,6 +140,8 @@ w4_detail::Metadata w4_detail::validate_metadata(Runtime &runtime, const ParamsM
 PreparedW4 prepare_w4_marlin(Runtime &runtime, const ParamsMap &raw, const nlohmann::json &config,
                              int split_dim, bool retained_global_scale_table,
                              std::optional<int64_t> expected_non_desc_group_offset) {
+    require(runtime.device().type() == infinilm::runtime::Device::Type::kNvidia,
+            "Marlin preparation is NVIDIA-only");
     const auto metadata = w4_detail::validate_metadata(runtime, raw, config, split_dim, retained_global_scale_table);
     const auto k = metadata.k, n = metadata.n, groups = metadata.groups;
     const auto scheme = metadata.scheme, group = metadata.group;

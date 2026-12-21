@@ -87,7 +87,9 @@ Tensor W4Execution::forward(Runtime &runtime, const Tensor &input, bool has_bias
                 if (!fn) throw std::runtime_error("MetaX GPTQ plugin ABI is missing");
                 return fn;
             }();
-            require(m <= INT32_MAX && k_ <= INT32_MAX && n_ <= INT32_MAX, "MetaX GPTQ shape overflow");
+            require(m && m <= INT32_MAX && k_ <= INT32_MAX && n_ <= INT32_MAX &&
+                        m <= INT32_MAX / k_ && m <= INT32_MAX / n_ &&
+                        k_ / 8 <= INT32_MAX / n_, "MetaX GPTQ shape overflow");
             const int status = kernel(a->data(), weight_->data(), zeros_->data(), scales_->data(),
                 has_bias ? bias_->data() : nullptr, output->data(), int(m), int(k_), int(n_),
                 group_ == -1 ? int(k_) : group_, alpha, reinterpret_cast<void *>(runtime.stream()));
