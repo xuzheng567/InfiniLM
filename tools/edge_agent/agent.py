@@ -167,11 +167,14 @@ class Evaluator:
 
 
 class ModelClient:
-    def __init__(self, endpoint, model, journal, max_tokens=4096, options=None):
+    def __init__(
+        self, endpoint, model, journal, max_tokens=4096, options=None, timeout=180
+    ):
         self.endpoint = endpoint.rstrip("/") + "/chat/completions"
         self.model = model
         self.journal = journal
         self.max_tokens = max_tokens
+        self.timeout = timeout
         self.tokens = 0
         self.options = options or {}
         if {"model", "messages", "max_tokens"}.intersection(self.options):
@@ -194,11 +197,27 @@ class ModelClient:
         request = urllib.request.Request(
             self.endpoint, data=json.dumps(body).encode(), headers=headers
         )
-        with urllib.request.urlopen(request, timeout=180) as response:
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
             result = json.load(response)
         self.tokens += result.get("usage", {}).get("total_tokens", 0)
         self.journal.emit("model_response", body=result)
-        return result["choices"][0]["message"]["content"]
+        content = result["choices"][0]["message"]["content"]
+        # Some local reasoning services return a textual thinking prefix when
+        # no server-side reasoning parser is configured. Keep raw evidence above,
+        # but send only the validated JSON action back into the tool conversation.
+        try:
+            json.loads(content)
+            return content
+        except (ValueError, TypeError):
+            pass
+        if isinstance(content, str) and "</think>" in content:
+            candidate = content.split("</think>", 1)[1].strip()
+            try:
+                json.loads(candidate)
+                return candidate
+            except ValueError:
+                pass
+        return content
 
 
 def run_loop(
@@ -222,6 +241,7 @@ def run_loop(
         },
     ]
     accepted_count = 0
+    inspection_steps = 0
     try:
         for step in range(max_steps):
             if client.tokens >= max_tokens:
@@ -231,16 +251,29 @@ def run_loop(
             try:
                 action = json.loads(raw)
                 name = action["action"]
+                inspection_limit = evaluator.config.get("max_inspection_steps")
+                if (
+                    name in ("list", "read")
+                    and inspection_limit is not None
+                    and inspection_steps >= inspection_limit
+                ):
+                    raise ValueError(
+                        "Inspection limit reached for this candidate. "
+                        "Use the available source context to write a focused change, "
+                        "then evaluate it."
+                    )
                 if name == "list":
                     p = workspace.path(action.get("path", "."))
                     result = sorted(x.name for x in p.iterdir() if x.name != ".git")[
                         :300
                     ]
+                    inspection_steps += 1
                 elif name == "read":
                     p = workspace.path(action["path"])
                     offset = max(0, int(action.get("offset", 0)))
                     limit = min(24000, max(1, int(action.get("limit", 16000))))
                     result = p.read_text(encoding="utf-8")[offset : offset + limit]
+                    inspection_steps += 1
                 elif name == "write":
                     workspace.write(action["path"], action["content"])
                     journal.emit(
@@ -293,6 +326,7 @@ def run_loop(
                         accepted = False
                         result = {"accepted": False, "error": str(error)}
                     workspace.settle(accepted)
+                    inspection_steps = 0
                     journal.emit("evaluation", **result)
                 elif name == "finish":
                     minimum = evaluator.config.get("min_candidates_before_finish", 1)
@@ -339,6 +373,7 @@ def main():
     parser.add_argument("--max-tokens", type=int, default=100000)
     parser.add_argument("--model-options", type=Path)
     parser.add_argument("--max-output-tokens", type=int, default=4096)
+    parser.add_argument("--model-timeout-seconds", type=float, default=180)
     args = parser.parse_args()
     root = Path(args.repo_path).resolve()
     config_path = Path(args.eval_config).resolve(strict=True)
@@ -355,6 +390,13 @@ def main():
         parser.error("Minimum improvement must be between zero and one.")
     if config.get("repetitions", 3) < 1:
         parser.error("At least one benchmark repetition is required.")
+    if args.model_timeout_seconds <= 0:
+        parser.error("Model timeout must be positive.")
+    inspection_limit = config.get("max_inspection_steps")
+    if inspection_limit is not None and (
+        type(inspection_limit) is not int or inspection_limit < 1
+    ):
+        parser.error("Inspection limit must be a positive integer.")
     journal = Journal(output)
     journal.emit(
         "start",
@@ -381,6 +423,7 @@ def main():
                     if args.model_options
                     else None
                 ),
+                timeout=args.model_timeout_seconds,
             ),
             Path(args.task_file).read_text(encoding="utf-8"),
             journal,

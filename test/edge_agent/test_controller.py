@@ -204,6 +204,31 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual((self.root / "app.py").read_bytes(), original)
         self.assertFalse(list(self.journal.output.glob("002*")))
 
+    def test_inspection_budget_requires_edit_and_allows_recovery(self):
+        self.config["max_inspection_steps"] = 1
+        result = self.run_actions(
+            [
+                {"action": "read", "path": "app.py"},
+                {"action": "read", "path": "app.py"},
+                {
+                    "action": "write",
+                    "path": "app.py",
+                    "content": "correct = True\nlatency = 50\n",
+                },
+                {"action": "evaluate", "hypothesis": "Measured improvement."},
+                {"action": "finish", "summary": "Finished."},
+            ]
+        )
+        self.assertEqual(result["accepted_count"], 1)
+        events = [
+            json.loads(s)
+            for s in (self.journal.output / "events.jsonl").read_text().splitlines()
+        ]
+        blocked = next(
+            e for e in events if e["kind"] == "tool_result" and e["step"] == 1
+        )
+        self.assertIn("Inspection limit reached", blocked["result"]["error"])
+
     def test_nonfinite_metric_rejected(self):
         result = self.run_actions(
             [
@@ -248,6 +273,11 @@ class ControllerTests(unittest.TestCase):
 
     def test_model_transport_and_secret_redaction(self):
         requests_seen = []
+        contents = [
+            '{"action":"finish"}',
+            'provider thinking prefix</think>\n{"action":"finish"}',
+            '{"action":"write","content":"keep </think> literal"}',
+        ]
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
@@ -266,7 +296,11 @@ class ControllerTests(unittest.TestCase):
                     json.dumps(
                         {
                             "choices": [
-                                {"message": {"content": '{"action":"finish"}'}}
+                                {
+                                    "message": {
+                                        "content": contents[len(requests_seen) - 1]
+                                    }
+                                }
                             ],
                             "usage": {"total_tokens": 5},
                         }
@@ -289,14 +323,21 @@ class ControllerTests(unittest.TestCase):
                         self.journal,
                         options={"chat_template_kwargs": {"enable_thinking": False}},
                     )
-                    response = client.next([{"role": "user", "content": "Optimize."}])
+                    responses = [
+                        client.next([{"role": "user", "content": "Optimize."}])
+                        for _ in contents
+                    ]
                 finally:
                     if old_key is None:
                         os.environ.pop("EDGE_AGENT_API_KEY", None)
                     else:
                         os.environ["EDGE_AGENT_API_KEY"] = old_key
-                self.assertEqual(json.loads(response)["action"], "finish")
-                self.assertEqual(client.tokens, 5)
+                self.assertEqual(json.loads(responses[0])["action"], "finish")
+                self.assertEqual(json.loads(responses[1])["action"], "finish")
+                self.assertEqual(
+                    json.loads(responses[2])["content"], "keep </think> literal"
+                )
+                self.assertEqual(client.tokens, 15)
                 self.assertEqual(requests_seen[0][0], "/v1/chat/completions")
                 self.assertEqual(requests_seen[0][1], "Bearer test-secret")
                 self.assertFalse(
