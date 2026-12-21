@@ -1,4 +1,5 @@
 """Compare native InfiniLM text generation to retained vendor vLLM token IDs."""
+
 import argparse
 import hashlib
 import json
@@ -35,32 +36,61 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(str(args.model), local_files_only=True)
     print("START_ENGINE", flush=True)
     start = time.monotonic()
-    llm = LLM(str(args.model), device="metax", dtype="float16", cache_type="paged",
-              num_blocks=64, block_size=64, max_batch_size=1, max_cache_len=4096,
-              max_tokens=8, attn_backend="flash-attn", enable_graph=False, enable_prefix_caching=False,
-              weight_load_mode="sync")
-    result = {"reference_sha256": hashlib.sha256(args.reference.read_bytes()).hexdigest(),
-              "dtype": "float16", "cache": "paged", "tp": 1, "graph": False,
-              "model_initialization_seconds": time.monotonic() - start, "cases": []}
+    llm = LLM(
+        str(args.model),
+        device="metax",
+        dtype="float16",
+        cache_type="paged",
+        num_blocks=64,
+        block_size=64,
+        max_batch_size=1,
+        max_cache_len=4096,
+        max_tokens=8,
+        attn_backend="paged-attn",
+        enable_graph=False,
+        enable_prefix_caching=False,
+        weight_load_mode="sync",
+    )
+    result = {
+        "reference_sha256": hashlib.sha256(args.reference.read_bytes()).hexdigest(),
+        "dtype": "float16",
+        "cache": "paged",
+        "tp": 1,
+        "graph": False,
+        "model_initialization_seconds": time.monotonic() - start,
+        "cases": [],
+    }
     print("MODEL_READY", flush=True)
     for round_index in range(args.rounds):
         for case in reference["runs"][0]["entries"]:
-            prompt = tokenizer.decode(case["prompt_token_ids"], skip_special_tokens=False)
+            prompt = tokenizer.decode(
+                case["prompt_token_ids"], skip_special_tokens=False
+            )
             start = time.monotonic()
             output = llm.generate(
-                prompts=[prompt], use_tqdm=False,
-                sampling_params=SamplingParams(temperature=0, top_k=1, top_p=1, max_tokens=8)
+                prompts=[prompt],
+                use_tqdm=False,
+                sampling_params=SamplingParams(
+                    temperature=0, top_k=1, top_p=1, max_tokens=8
+                ),
             )[0]
             actual = list(output.outputs[0].token_ids)
-            row = {"round": round_index, "expected": case["token_ids"], "actual": actual,
-                   "prompt_tokens": len(case["prompt_token_ids"]),
-                   "prompt_match": list(output.prompt_token_ids) == case["prompt_token_ids"],
-                   "seconds": time.monotonic() - start}
+            row = {
+                "round": round_index,
+                "expected": case["token_ids"],
+                "actual": actual,
+                "prompt_tokens": len(case["prompt_token_ids"]),
+                "prompt_match": list(output.prompt_token_ids)
+                == case["prompt_token_ids"],
+                "seconds": time.monotonic() - start,
+            }
             row["match"] = row["prompt_match"] and actual == row["expected"]
             result["cases"].append(row)
             args.output.write_text(json.dumps(result, indent=2))
             print("CASE", json.dumps(row), flush=True)
-    result["correct"] = bool(result["cases"]) and all(row["match"] for row in result["cases"])
+    result["correct"] = bool(result["cases"]) and all(
+        row["match"] for row in result["cases"]
+    )
     args.output.write_text(json.dumps(result, indent=2))
     if not result["correct"]:
         raise AssertionError("InfiniLM / vLLM token parity failed")
