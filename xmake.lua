@@ -122,13 +122,8 @@ target_end()
 
 target("_infinilm")
     if has_config("gemma4-unified-metax") then
-        local maca = os.getenv("MACA_PATH") or "/opt/maca"
-        add_rules("gemma4_unified.metax")
         add_files("csrc/models/gemma4_unified/gemma4_unified_for_conditional_generation.cpp",
                   {defines = "INFINILM_GEMMA4_UNIFIED_METAX"})
-        add_files("csrc/models/gemma4_unified/gemma4_unified_metax.maca")
-        add_linkdirs(path.join(maca, "lib"))
-        add_links("mcruntime")
     end
     if PYBIND11_INCLUDE then
         add_includedirs(PYBIND11_INCLUDE)

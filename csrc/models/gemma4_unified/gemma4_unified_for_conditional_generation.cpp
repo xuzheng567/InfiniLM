@@ -3,12 +3,13 @@
 #include "../../execution/submit.hpp"
 #include "../../global_state/forward_context.hpp"
 #include "../../layers/linear/dense.hpp"
+#include "../../runtime/custom_types.h"
 #include "../models_registry.hpp"
 #include "gemma4_unified_checkpoint.hpp"
-#include "gemma4_unified_metax.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <stdexcept>
 
@@ -22,14 +23,9 @@ using runtime::Tensor;
 using namespace infini::ops;
 
 constexpr auto bf16 = DataType::kBFloat16;
+constexpr auto fp32 = DataType::kFloat32;
 constexpr auto metax_device = Device::Type::kMetax;
 constexpr size_t query_tile = 128;
-
-void check_launch(int status, const char *operation) {
-    if (status != 0) {
-        throw std::runtime_error(std::string("Gemma4Unified MetaX ") + operation + " failed with error " + std::to_string(status));
-    }
-}
 
 template <class Op, class... Args>
 void submit(Runtime &runtime, const Args &...args) {
@@ -37,13 +33,104 @@ void submit(Runtime &runtime, const Args &...args) {
                           Op::DefaultConfig(metax_device), args...);
 }
 
+// MetaX uses little-endian storage. Keep the underlying tensor alive while
+// device operators access a word or half-word view of its allocation.
+Tensor word_view(const Tensor &tensor, size_t byte_offset, size_t count, size_t stride, DataType type) {
+    auto *data = const_cast<std::byte *>(tensor->data());
+    return Tensor::strided_from_blob(data + byte_offset, {count}, {static_cast<ptrdiff_t>(stride)},
+                                     type, tensor->device(), std::make_shared<Tensor>(tensor));
+}
+
+Tensor bf16_indices(Runtime &runtime, const Tensor &source, size_t byte_offset, size_t stride) {
+    const size_t count = source->numel();
+    auto indices = Tensor::empty(runtime, {count}, DataType::kInt64);
+    submit<Fill>(runtime, indices, 0.0, indices);
+    auto low_words = word_view(indices, 0, count, 4, DataType::kUInt16);
+    submit<Copy>(runtime, word_view(source, byte_offset, count, stride, DataType::kUInt16), true, low_words);
+    return indices;
+}
+
+Tensor rounding_bias(Runtime &runtime) {
+    std::vector<uint32_t> biases(1 << 16);
+    for (uint32_t upper = 0; upper < biases.size(); ++upper) {
+        // The rounding carry preserves infinities and keeps NaNs from wrapping.
+        const auto magnitude = upper & 0x7fffU;
+        if (magnitude == 0x7f80U) {
+            biases[upper] = 0xffffU;
+        } else if (magnitude > 0x7f80U) {
+            const auto quiet_nan = (upper & 0x8000U) | 0x7fc0U;
+            biases[upper] = (quiet_nan - upper) << 16;
+        } else {
+            biases[upper] = 0x7fffU + (upper & 1U);
+        }
+    }
+    auto result = Tensor::empty(runtime, {biases.size()}, DataType::kUInt32);
+    runtime.memcpyH2D(result->data(), biases.data(), result->nbytes(), false);
+    return result;
+}
+
+Tensor widen_bf16(Runtime &runtime, const Tensor &input) {
+    auto source = input->contiguous(runtime);
+    auto output = Tensor::empty(runtime, input->shape(), fp32);
+    const size_t count = input->numel();
+    auto words = word_view(output, 0, count, 1, DataType::kUInt32);
+    submit<Fill>(runtime, words, 0.0, words);
+    auto high_words = word_view(output, 2, count, 2, DataType::kUInt16);
+    submit<Copy>(runtime, word_view(source, 0, count, 1, DataType::kUInt16), true, high_words);
+    return output;
+}
+
+Tensor round_to_bf16(Runtime &runtime, const Tensor &input, const Tensor &bias_table) {
+    const size_t count = input->numel();
+    auto indices = bf16_indices(runtime, input, 2, 2);
+    auto adjustment = Tensor::empty(runtime, {count}, DataType::kUInt32);
+    submit<Take>(runtime, bias_table, indices, adjustment);
+    auto rounded = Tensor::empty(runtime, {count}, DataType::kUInt32);
+    submit<Add>(runtime, word_view(input, 0, count, 1, DataType::kUInt32), adjustment, rounded);
+    auto output = Tensor::empty(runtime, input->shape(), bf16);
+    auto bits = word_view(output, 0, count, 1, DataType::kUInt16);
+    submit<Copy>(runtime, word_view(rounded, 2, count, 2, DataType::kUInt16), true, bits);
+    return output;
+}
+
+Tensor softcap_table(Runtime &runtime, float cap) {
+    // The scalar function is defined for every BF16 encoding. Its table
+    // depends only on the model configuration, never on a request or weights.
+    std::vector<bf16_t> values(1 << 16);
+    for (size_t i = 0; i < values.size(); ++i) {
+        const auto x = _bf16_to_f32(bf16_t{static_cast<uint16_t>(i)});
+        const auto scaled = _bf16_to_f32(_f32_to_bf16(x / cap));
+        const auto limited = _bf16_to_f32(_f32_to_bf16(std::tanh(scaled)));
+        values[i] = _f32_to_bf16(limited * cap);
+    }
+    auto table = Tensor::empty(runtime, {values.size()}, bf16);
+    runtime.memcpyH2D(table->data(), values.data(), table->nbytes(), false);
+    return table;
+}
+
 Tensor linear(Runtime &runtime, const Tensor &input, const Tensor &weight) {
     return layers::linear::dense_projection(runtime, input, weight, std::nullopt);
 }
 
+Tensor pad_projection_columns(Runtime &runtime, const Tensor &matrix) {
+    constexpr size_t column_alignment = 8;
+    const size_t columns = matrix->size(1);
+    const size_t padded_columns = columns + column_alignment - columns % column_alignment;
+    auto padded = Tensor::empty(runtime, {matrix->size(0), padded_columns}, bf16);
+    submit<Fill>(runtime, padded, 0.0, padded);
+    submit<Copy>(runtime, matrix, true, padded->narrow({{1, 0, columns}}));
+    return padded;
+}
+
 Tensor norm(Runtime &runtime, const Tensor &input, const Tensor &weight, float epsilon) {
+    static const auto config = [] {
+        RmsNormConfig ordered(RmsNormConfig::Mode::NormalizeThenScale);
+        ordered.set_implementation_index(Config::kAutomaticImplementation);
+        return ordered;
+    }();
     auto output = Tensor::empty(runtime, input->shape(), bf16);
-    submit<RmsNorm>(runtime, input, weight, epsilon, output);
+    execution::submit<RmsNorm>(runtime, execution::RecordingPolicy::DeviceOnly,
+                               config, input, weight, epsilon, output);
     return output;
 }
 
@@ -53,7 +140,7 @@ Tensor layer_norm(Runtime &runtime, const Tensor &input, const Tensor &weight, c
     return output;
 }
 
-Tensor media_bf16(Runtime &runtime, const Tensor &input) {
+Tensor media_bf16(Runtime &runtime, const Tensor &input, const Tensor &bias_table) {
     if (!input || input->device() != runtime.device() || !input->is_contiguous()
         || input->ndim() != 2 || input->numel() == 0) {
         throw std::invalid_argument("Gemma4Unified media values must be a contiguous matrix on the MetaX device");
@@ -64,11 +151,24 @@ Tensor media_bf16(Runtime &runtime, const Tensor &input) {
     if (input->dtype() != DataType::kFloat32) {
         throw std::invalid_argument("Gemma4Unified media values must be float32 or BF16");
     }
-    auto output = Tensor::empty(runtime, input->shape(), bf16);
-    check_launch(metax::cast_to_bf16(reinterpret_cast<const float *>(input->data()), output->data(),
-                                     input->numel(), runtime.stream()),
-                 "media cast");
-    return output;
+    return round_to_bf16(runtime, input, bias_table);
+}
+
+void add_image_positions(Runtime &runtime, const Tensor &hidden, const Tensor &xy, const Tensor &table) {
+    auto positions = Tensor::empty(runtime, {2, hidden->size(0), hidden->size(1)}, bf16);
+    // MetaX Embedding leaves out-of-range coordinates unwritten. Preserve the zero contribution.
+    submit<Fill>(runtime, positions, 0.0, positions);
+    for (size_t axis = 0; axis < 2; ++axis) {
+        auto indices = xy->narrow({{1, axis, 1}})->squeeze(1);
+        auto weights = table->narrow({{1, axis, 1}})->squeeze(1);
+        auto output = positions->narrow({{0, axis, 1}})->squeeze(0);
+        submit<Embedding>(runtime, indices, weights, output);
+    }
+    auto x = positions->narrow({{0, 0, 1}})->squeeze(0);
+    auto y = positions->narrow({{0, 1, 1}})->squeeze(0);
+    // Round the sum of the position embeddings to BF16 before adding the hidden state.
+    submit<Add>(runtime, x, y, x);
+    submit<Add>(runtime, hidden, x, hidden);
 }
 
 struct ImageProjection {
@@ -77,8 +177,8 @@ struct ImageProjection {
     Tensor output_weight, output_norm;
     float epsilon{};
 
-    Tensor forward(Runtime &runtime, const InfinilmModel::MediaInput &media) const {
-        auto pixels = media_bf16(runtime, media.values);
+    Tensor forward(Runtime &runtime, const InfinilmModel::MediaInput &media, const Tensor &bias_table) const {
+        auto pixels = media_bf16(runtime, media.values, bias_table);
         if (!media.positions || !*media.positions || pixels->size(1) != patch_weight->size(1)) {
             throw std::invalid_argument("Gemma4Unified image patch width or positions are invalid");
         }
@@ -88,12 +188,16 @@ struct ImageProjection {
             throw std::invalid_argument("Gemma4Unified positions must be int64 XY pairs on the MetaX device");
         }
         auto hidden = layer_norm(runtime, pixels, patch_norm_weight, patch_norm_bias);
-        hidden = layers::linear::dense_projection(runtime, hidden, patch_weight, patch_bias);
+        // Append a constant feature so the bias is included before the BF16 write.
+        auto patches = pad_projection_columns(runtime, hidden);
+        auto weights = pad_projection_columns(runtime, patch_weight);
+        const size_t bias_column = patches->size(1) - 1;
+        auto constant = patches->narrow({{1, bias_column, 1}});
+        submit<Fill>(runtime, constant, 1.0, constant);
+        submit<Copy>(runtime, patch_bias->unsqueeze(1), true, weights->narrow({{1, bias_column, 1}}));
+        hidden = linear(runtime, patches, weights);
         hidden = layer_norm(runtime, hidden, embed_norm_weight, embed_norm_bias);
-        check_launch(metax::add_image_positions(hidden->data(), reinterpret_cast<const int64_t *>(xy->data()),
-                                                position_table->data(), hidden->size(0), hidden->size(1),
-                                                position_table->size(0), runtime.stream()),
-                     "factorized image positions");
+        add_image_positions(runtime, hidden, xy, position_table);
         hidden = layer_norm(runtime, hidden, position_norm_weight, position_norm_bias);
         return linear(runtime, norm(runtime, hidden, output_norm, epsilon), output_weight);
     }
@@ -103,8 +207,8 @@ struct AudioProjection {
     Tensor weight, unit_norm;
     float epsilon{};
 
-    Tensor forward(Runtime &runtime, const InfinilmModel::MediaInput &media) const {
-        auto frames = media_bf16(runtime, media.values);
+    Tensor forward(Runtime &runtime, const InfinilmModel::MediaInput &media, const Tensor &bias_table) const {
+        auto frames = media_bf16(runtime, media.values, bias_table);
         if (media.positions || frames->size(1) != weight->size(1)) {
             throw std::invalid_argument("Gemma4Unified audio frames have invalid width or positions");
         }
@@ -112,10 +216,40 @@ struct AudioProjection {
     }
 };
 
-struct VisionMask {
-    std::vector<std::pair<size_t, size_t>> spans;
-    Tensor block_ids;
-};
+using ImageSpans = std::vector<std::pair<size_t, size_t>>;
+
+void mask_attention(Runtime &runtime, const Tensor &scores, size_t query_count, size_t query_start,
+                    size_t key_start, size_t window, const ImageSpans &images) {
+    const size_t key_count = scores->shape().back();
+    const size_t offset = query_start - key_start;
+    if (query_count == 1 && key_count == offset + 1 && (!window || key_count <= window)) {
+        return;
+    }
+    const Shape shape{query_count, key_count};
+    auto negative = Tensor::empty(runtime, shape, bf16);
+    auto mask = Tensor::empty(runtime, shape, bf16);
+    const auto diagonal = static_cast<int64_t>(offset);
+    submit<Fill>(runtime, negative, -std::numeric_limits<double>::infinity(), negative);
+    submit<Triu>(runtime, negative, diagonal + 1, mask);
+    if (window && offset + query_count > window) {
+        auto expired = Tensor::empty(runtime, shape, bf16);
+        submit<Tril>(runtime, negative, diagonal - static_cast<int64_t>(window), expired);
+        submit<Add>(runtime, mask, expired, mask);
+    }
+    for (const auto &[begin, end] : images) {
+        const auto query_begin = std::max(begin, query_start);
+        const auto query_end = std::min(end, query_start + query_count);
+        if (query_begin < query_end) {
+            const auto key_begin = std::max(begin, key_start);
+            const auto key_end = std::min(end, key_start + key_count);
+            auto same_image = mask->narrow({{0, query_begin - query_start, query_end - query_begin},
+                                            {1, key_begin - key_start, key_end - key_begin}});
+            submit<Fill>(runtime, same_image, 0.0, same_image);
+        }
+    }
+    auto heads = scores->view({scores->numel() / (query_count * key_count), query_count, key_count});
+    submit<Add>(runtime, heads, mask, heads);
+}
 
 Tensor gemm(Runtime &runtime, const Tensor &a, const Tensor &b, const Shape &shape, bool transpose_b) {
     auto output = Tensor::empty(runtime, shape, bf16);
@@ -134,15 +268,14 @@ struct DecoderLayer {
 
 void rotate(Runtime &runtime, Tensor &values, const Tensor &positions,
             const AttentionConfig &config) {
-    check_launch(metax::rotate(values->data(), reinterpret_cast<const int64_t *>(positions->data()),
-                               values->size(0), values->size(1), config.head_dim,
-                               config.rotary_dim, static_cast<float>(config.rope_theta), runtime.stream()),
-                 "rotary embedding");
+    submit<RotaryEmbeddingFromTheta>(runtime, positions->view({values->size(0)}), values,
+                                      static_cast<int64_t>(config.rotary_dim),
+                                      static_cast<float>(config.rope_theta));
 }
 
 Tensor attend(Runtime &runtime, const DecoderLayer &layer, const Tensor &input,
               const Tensor &positions, const Tensor &cache, size_t past, size_t window,
-              size_t query_heads, float epsilon, const VisionMask &vision) {
+              size_t query_heads, float epsilon, const ImageSpans &images, const Tensor &bias_table) {
     const auto &config = layer.attention;
     const size_t tokens = input->size(0);
     const size_t dim = config.head_dim;
@@ -170,7 +303,7 @@ Tensor attend(Runtime &runtime, const DecoderLayer &layer, const Tensor &input,
         const size_t query_start = past + start;
         size_t key_start = window && query_start >= window ? query_start - window + 1 : 0;
         size_t key_end = query_start + count;
-        for (const auto &[begin, end] : vision.spans) {
+        for (const auto &[begin, end] : images) {
             if (begin < query_start + count && query_start < end) {
                 key_start = std::min(key_start, begin);
                 key_end = std::max(key_end, end);
@@ -181,13 +314,11 @@ Tensor attend(Runtime &runtime, const DecoderLayer &layer, const Tensor &input,
         auto k = cached_key->narrow({{1, key_start, key_count}});
         auto v = cached_value->narrow({{1, key_start, key_count}});
         auto scores = gemm(runtime, q, k, {kv_heads, groups * count, key_count}, true);
-        check_launch(metax::mask(scores->data(), query_heads * count, count, key_count,
-                                 query_start, key_start, window,
-                                 vision.block_ids ? reinterpret_cast<const int32_t *>(vision.block_ids->data()) : nullptr,
-                                 runtime.stream()),
-                     "causal attention mask");
-        auto probabilities = Tensor::empty(runtime, scores->shape(), bf16);
-        submit<Softmax>(runtime, scores, int64_t{-1}, std::optional<DataType>{}, probabilities);
+        mask_attention(runtime, scores, count, query_start, key_start, window, images);
+        auto scores_fp32 = widen_bf16(runtime, scores);
+        auto probabilities_fp32 = Tensor::empty(runtime, scores->shape(), fp32);
+        submit<Softmax>(runtime, scores_fp32, int64_t{-1}, std::optional<DataType>{}, probabilities_fp32);
+        auto probabilities = round_to_bf16(runtime, probabilities_fp32, bias_table);
         auto tile = gemm(runtime, probabilities, v, {kv_heads, groups * count, dim}, false)
                         ->view({query_heads, count, dim})
                         ->permute({1, 0, 2});
@@ -214,7 +345,8 @@ public:
         context_length_ = text.at("max_position_embeddings");
         window_ = text.at("sliding_window");
         epsilon_ = text.at("rms_norm_eps");
-        softcap_ = text.at("final_logit_softcapping");
+        softcap_ = softcap_table(runtime, text.at("final_logit_softcapping").get<float>());
+        rounding_bias_ = rounding_bias(runtime);
         pad_token_id_ = text.at("pad_token_id");
         bidirectional_vision_ = text.value("use_bidirectional_attention", std::string{}) == "vision";
         for (const auto &[name, shape] : checkpoint_shapes(config_)) {
@@ -333,7 +465,7 @@ public:
             throw std::invalid_argument("Gemma4Unified received invalid static KV metadata");
         }
         auto text_ids = ids->view({tokens});
-        VisionMask vision;
+        ImageSpans images;
         if (!input.media_inputs.empty()) {
             if (*past != 0) {
                 throw std::invalid_argument("Gemma4Unified requires complete media prefill");
@@ -352,35 +484,29 @@ public:
                 auto span_ids = text_ids->narrow({{0, media.start, media.end - media.start}});
                 submit<Fill>(runtime, span_ids, static_cast<double>(pad_token_id_), span_ids);
                 if (image && bidirectional_vision_) {
-                    if (!vision.spans.empty() && vision.spans.back().second == media.start) {
-                        vision.spans.back().second = media.end;
+                    if (!images.empty() && images.back().second == media.start) {
+                        images.back().second = media.end;
                     } else {
-                        vision.spans.emplace_back(media.start, media.end);
+                        images.emplace_back(media.start, media.end);
                     }
                 }
             }
-        }
-        if (!vision.spans.empty()) {
-            std::vector<int32_t> block_ids(tokens, -1);
-            for (size_t i = 0; i < vision.spans.size(); ++i) {
-                const auto [begin, end] = vision.spans[i];
-                std::fill(block_ids.begin() + begin, block_ids.begin() + end, static_cast<int32_t>(i));
-            }
-            vision.block_ids = Tensor::empty(runtime, {tokens}, DataType::kInt32);
-            runtime.memcpyH2D(vision.block_ids->data(), block_ids.data(), vision.block_ids->nbytes(), false);
         }
         auto hidden = Tensor::empty(runtime, {tokens, config_.hidden_size()}, bf16);
         submit<Embedding>(runtime, text_ids, embedding_, hidden);
         submit<Mul>(runtime, hidden, embedding_scale_, hidden);
         for (const auto &media : input.media_inputs) {
-            auto projected = media.modality == "image" ? image_.forward(runtime, media) : audio_.forward(runtime, media);
+            auto projected = media.modality == "image"
+                ? image_.forward(runtime, media, rounding_bias_)
+                : audio_.forward(runtime, media, rounding_bias_);
             hidden->narrow({{0, media.start, media.end - media.start}})->copy_from(runtime, projected);
         }
         for (size_t i = 0; i < layers_.size(); ++i) {
             const auto &layer = layers_[i];
             auto attention_input = norm(runtime, hidden, layer.input_norm, epsilon_);
             auto attention = attend(runtime, layer, attention_input, positions, fc.kv_cache_vec[i],
-                                    *past, layer.attention.sliding ? window_ : 0, query_heads_, epsilon_, vision);
+                                    *past, layer.attention.sliding ? window_ : 0, query_heads_, epsilon_, images,
+                                    rounding_bias_);
             attention = norm(runtime, attention, layer.post_attention_norm, epsilon_);
             submit<Add>(runtime, hidden, attention, hidden);
 
@@ -397,18 +523,20 @@ public:
         auto logits_input = input.sample_all_positions ? hidden : hidden->narrow({{0, tokens - 1, 1}});
         // Use the same allocation as the token embedding for the tied LM head.
         auto logits = linear(runtime, logits_input, embedding_);
-        check_launch(metax::softcap(logits->data(), logits->numel(), softcap_, runtime.stream()), "logits softcap");
-        return {logits->unsqueeze(0), hidden->unsqueeze(0)};
+        auto indices = bf16_indices(runtime, logits, 0, 1);
+        auto capped = Tensor::empty(runtime, logits->shape(), bf16);
+        submit<Take>(runtime, softcap_, indices, capped->view({capped->numel()}));
+        return {capped->unsqueeze(0), hidden->unsqueeze(0)};
     }
 
 private:
     Gemma4UnifiedConfig config_;
     size_t query_heads_{}, context_length_{}, window_{};
-    float epsilon_{}, softcap_{};
+    float epsilon_{};
     int64_t pad_token_id_{};
     bool bidirectional_vision_{};
     std::vector<DecoderLayer> layers_;
-    Tensor embedding_, final_norm_, embedding_scale_;
+    Tensor embedding_, final_norm_, embedding_scale_, softcap_, rounding_bias_;
     ImageProjection image_;
     AudioProjection audio_;
 };
