@@ -124,6 +124,9 @@ target("_infinilm")
     if has_config("gemma4-unified-packed-gate-up") then
         add_defines("INFINILM_GEMMA4_UNIFIED_PACKED_GATE_UP")
     end
+    if has_config("gemma4-unified-linked-flash") then
+        add_defines("INFINILM_GEMMA4_UNIFIED_LINKED_FLASH")
+    end
     if PYBIND11_INCLUDE then
         add_includedirs(PYBIND11_INCLUDE)
         if PYTHON_INCLUDE_DIR then

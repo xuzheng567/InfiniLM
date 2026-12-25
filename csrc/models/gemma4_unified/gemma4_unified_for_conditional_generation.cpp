@@ -5,11 +5,14 @@
 #include "../models_registry.hpp"
 #include "gemma4_unified_checkpoint.hpp"
 
+#include <base/flash_attn_varlen_func.h>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <tuple>
 
 namespace infinilm::models::gemma4_unified {
 namespace {
@@ -286,7 +289,8 @@ void rotate(Runtime &runtime, Tensor &values, const Tensor &positions,
 
 Tensor attend(Runtime &runtime, const DecoderLayer &layer, const Tensor &input,
               const Tensor &positions, const Tensor &cache, size_t past, size_t window,
-              size_t query_heads, float epsilon, const ImageSpans &images, const Tensor &bias_table) {
+              size_t query_heads, float epsilon, const ImageSpans &images, const Tensor &bias_table,
+              const Tensor &prefill_offsets) {
     const auto &config = layer.attention;
     const size_t tokens = input->size(0);
     const size_t dim = config.head_dim;
@@ -309,6 +313,29 @@ Tensor attend(Runtime &runtime, const DecoderLayer &layer, const Tensor &input,
     cached_value->narrow({{1, past, tokens}})->copy_from(runtime, value->permute({1, 0, 2}));
 
     auto context = Tensor::empty(runtime, {tokens, query_heads, dim}, bf16);
+    if (prefill_offsets && dim == 256) {
+        const std::vector<int64_t> flash_window{
+            window ? static_cast<int64_t>(window - 1) : -1, window ? 0 : -1};
+        const auto config = Config::Automatic();
+        const auto arguments = std::make_tuple(
+            query, key, value, prefill_offsets, prefill_offsets,
+            std::optional<Tensor>{}, std::optional<Tensor>{},
+            static_cast<int64_t>(tokens), static_cast<int64_t>(tokens),
+            0.0, std::optional<double>{1.0}, true, flash_window, 0.0, false, false,
+            context, std::optional<Tensor>{}, std::optional<Tensor>{});
+        const auto try_flash = [&](const auto &...args) {
+            if (!FlashAttnVarlenFunc::CanMake(config, execution::detail::view(args)...)) {
+                return false;
+            }
+            execution::submit<FlashAttnVarlenFunc>(runtime, execution::RecordingPolicy::DeviceOnly,
+                                                   config, args...);
+            return true;
+        };
+        if (std::apply(try_flash, arguments)) {
+            return linear(runtime, context->view({tokens, query_heads * dim}), layer.attention_output);
+        }
+    }
+
     for (size_t start = 0; start < tokens; start += query_tile) {
         const size_t count = std::min(query_tile, tokens - start);
         const size_t query_start = past + start;
@@ -351,6 +378,9 @@ public:
             throw std::invalid_argument("Gemma4Unified text requires one accelerator, static attention and BF16 KV");
         }
         model_config_ = std::move(config);
+#ifdef INFINILM_GEMMA4_UNIFIED_LINKED_FLASH
+        use_varlen_attention_ = !FlashAttnVarlenFunc::active_implementation_indices(runtime.device().type()).empty();
+#endif
         const auto &text = config_.json().at("text_config");
         query_heads_ = text.at("num_attention_heads");
         context_length_ = text.at("max_position_embeddings");
@@ -521,6 +551,12 @@ public:
                 }
             }
         }
+        Tensor prefill_offsets;
+        if (use_varlen_attention_ && *past == 0 && tokens > 1 && images.empty()) {
+            const int32_t offsets[] = {0, static_cast<int32_t>(tokens)};
+            prefill_offsets = Tensor::empty(runtime, {2}, DataType::kInt32);
+            runtime.memcpyH2D(prefill_offsets->data(), offsets, sizeof(offsets), false);
+        }
         auto hidden = Tensor::empty(runtime, {tokens, config_.hidden_size()}, bf16);
         submit<Embedding>(runtime, text_ids, embedding_, hidden);
         submit<Mul>(runtime, hidden, embedding_scale_, hidden);
@@ -536,7 +572,7 @@ public:
             auto attention_input = norm(runtime, hidden, layer.input_norm, epsilon_);
             auto attention = attend(runtime, layer, attention_input, positions, fc.kv_cache_vec[i],
                                     *past, layer.attention.sliding ? window_ : 0, query_heads_, epsilon_, images,
-                                    rounding_bias_);
+                                    rounding_bias_, prefill_offsets);
             attention = norm(runtime, attention, layer.post_attention_norm, epsilon_);
             submit<Add>(runtime, hidden, attention, hidden);
 
@@ -580,7 +616,7 @@ private:
     size_t query_heads_{}, context_length_{}, window_{};
     float epsilon_{};
     int64_t pad_token_id_{};
-    bool bidirectional_vision_{};
+    bool bidirectional_vision_{}, use_varlen_attention_{};
     std::vector<DecoderLayer> layers_;
     Tensor embedding_, final_norm_, embedding_scale_, softcap_, rounding_bias_;
     ImageProjection image_;
