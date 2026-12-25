@@ -450,6 +450,10 @@ InferEngine::Input::to_model_input(
     input.logical_kv_upper_bound = logical_kv_upper_bound;
     input.diffusion_preview = diffusion_preview;
     input.diffusion_expert_budget = diffusion_expert_budget;
+    for (const auto &media : media_inputs) {
+        input.media_inputs.push_back({media.modality, media.start, media.end,
+                                      to_device(media.values).value(), to_device(media.positions)});
+    }
 
     auto &attn_metadata = forward_context.attn_metadata;
     attn_metadata = {

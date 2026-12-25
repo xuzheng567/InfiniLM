@@ -290,6 +290,8 @@ def load_model_state_dict_by_file(
 
     model_type = model.hf_config.get("model_type", "")
     is_ernie = model_type == "ernie4_5_moe_vl"
+    # Unified binds the exact published keys, including the modality weights.
+    strict_checkpoint_keys = model_type == "gemma4_unified"
     tie_word_embeddings = _declares_tied_embeddings(model.hf_config)
     model_keys = model.state_dict_keyname()
     model_key_set = set(model_keys)
@@ -483,7 +485,7 @@ def load_model_state_dict_by_file(
                     else:
                         params = remapper(params, config=model.hf_config)
                 try:
-                    yield os.path.basename(file_path), params, False
+                    yield os.path.basename(file_path), params, strict_checkpoint_keys
                 finally:
                     params.clear()
                     del params

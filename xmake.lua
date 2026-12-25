@@ -144,7 +144,12 @@ target("_infinilm")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
 
-    add_files("csrc/**.cpp|runtime/**.cpp")
+    -- Gemma 4 Unified needs the extended InfiniOps API.
+    if os.isfile(path.join(INFINI_ROOT, "include/base/rotary_embedding_from_theta.h")) then
+        add_files("csrc/**.cpp|runtime/**.cpp")
+    else
+        add_files("csrc/**.cpp|runtime/**.cpp|models/gemma4_unified/gemma4_unified_for_conditional_generation.cpp")
+    end
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
 
     set_installdir("python")

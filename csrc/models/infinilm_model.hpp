@@ -21,6 +21,14 @@ struct ForwardContext;
 
 class InfinilmModel : public infinilm::weights::ModelWeights {
 public:
+    struct MediaInput {
+        std::string modality;
+        size_t start;
+        size_t end;
+        infinilm::runtime::Tensor values;
+        std::optional<infinilm::runtime::Tensor> positions;
+    };
+
     struct Config {
         std::string model_type;
         virtual ~Config() = default;
@@ -69,6 +77,8 @@ public:
         size_t logical_kv_upper_bound{0};
         bool diffusion_preview{false};
         bool diffusion_expert_budget{false};
+        /// Preprocessed media with its placeholder span in the current prefill.
+        std::vector<MediaInput> media_inputs;
     };
 
     struct Output {
