@@ -101,6 +101,7 @@ public:
         std::optional<nsa::Snapshot> nsa_owner_snapshot;
         bool diffusion_preview{false};
         bool diffusion_expert_budget{false};
+        std::vector<infinilm::InfinilmModel::MediaInput> media_inputs;
 
         infinilm::InfinilmModel::Input to_model_input(
             infinilm::runtime::Device device,

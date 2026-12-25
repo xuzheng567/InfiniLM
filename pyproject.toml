@@ -27,6 +27,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+gemma4-audio = ["soundfile>=0.13", "soxr>=0.5"]
 torch-compat = ["torch"]
 server = ["fastapi", "uvicorn", "jsonschema>=4.18"]
 
