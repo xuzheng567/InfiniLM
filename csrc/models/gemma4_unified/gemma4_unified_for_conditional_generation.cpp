@@ -506,6 +506,7 @@ public:
                 : audio_.forward(runtime, media, rounding_bias_);
             hidden->narrow({{0, media.start, media.end - media.start}})->copy_from(runtime, projected);
         }
+        const bool decode = tokens == 1 && *past != 0;
         for (size_t i = 0; i < layers_.size(); ++i) {
             const auto &layer = layers_[i];
             auto attention_input = norm(runtime, hidden, layer.input_norm, epsilon_);
@@ -518,11 +519,19 @@ public:
             auto mlp_input = norm(runtime, hidden, layer.pre_mlp_norm, epsilon_);
             auto gate = linear(runtime, mlp_input, layer.gate);
             auto up = linear(runtime, mlp_input, layer.up);
-            submit<Gelu>(runtime, gate, std::string("tanh"), gate);
-            submit<Mul>(runtime, gate, up, gate);
+            if (decode) {
+                submit<GeluTanhMul>(runtime, gate, up);
+            } else {
+                submit<Gelu>(runtime, gate, std::string("tanh"), gate);
+                submit<Mul>(runtime, gate, up, gate);
+            }
             auto mlp = norm(runtime, linear(runtime, gate, layer.down), layer.post_mlp_norm, epsilon_);
-            submit<Add>(runtime, hidden, mlp, hidden);
-            submit<Mul>(runtime, hidden, layer.scalar, hidden);
+            if (decode) {
+                submit<AddThenScale>(runtime, hidden, mlp, layer.scalar);
+            } else {
+                submit<Add>(runtime, hidden, mlp, hidden);
+                submit<Mul>(runtime, hidden, layer.scalar, hidden);
+            }
         }
         hidden = norm(runtime, hidden, final_norm_, epsilon_);
         auto logits_input = input.sample_all_positions ? hidden : hidden->narrow({{0, tokens - 1, 1}});
