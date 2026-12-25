@@ -1,0 +1,5 @@
+option("gemma4-unified-packed-gate-up")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Use a packed Gate/Up GEMV for Gemma 4 Unified decode")
+option_end()

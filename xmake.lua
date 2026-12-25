@@ -31,6 +31,8 @@ local MUSA_ROOT =
 local TORCH_LIB = os.getenv("TORCH_LIB")
 set_toolchains("gcc")
 
+includes("csrc/models/gemma4_unified/xmake.lua")
+
 -- A build configured with `-m release` does not gain optimization unless the
 -- project selects a mode rule or optimization explicitly. Keep symbols for
 -- runtime diagnostics while optimizing every production target.
@@ -119,6 +121,9 @@ target("infinilm_runtime")
 target_end()
 
 target("_infinilm")
+    if has_config("gemma4-unified-packed-gate-up") then
+        add_defines("INFINILM_GEMMA4_UNIFIED_PACKED_GATE_UP")
+    end
     if PYBIND11_INCLUDE then
         add_includedirs(PYBIND11_INCLUDE)
         if PYTHON_INCLUDE_DIR then

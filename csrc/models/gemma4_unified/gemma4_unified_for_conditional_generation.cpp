@@ -24,6 +24,12 @@ constexpr auto bf16 = DataType::kBFloat16;
 constexpr auto fp32 = DataType::kFloat32;
 constexpr size_t query_tile = 128;
 
+#ifdef INFINILM_GEMMA4_UNIFIED_PACKED_GATE_UP
+constexpr bool pack_decode_gate_up = true;
+#else
+constexpr bool pack_decode_gate_up = false;
+#endif
+
 template <class Op, class... Args>
 void submit(Runtime &runtime, const Args &...args) {
     execution::submit<Op>(runtime, execution::RecordingPolicy::DeviceOnly,
@@ -268,7 +274,7 @@ struct DecoderLayer {
     AttentionConfig attention;
     Tensor input_norm, post_attention_norm, pre_mlp_norm, post_mlp_norm;
     Tensor query, key, value, attention_output, query_norm, key_norm, unit_value_norm;
-    Tensor gate, up, down, scalar;
+    Tensor gate, up, gate_up, down, scalar;
 };
 
 void rotate(Runtime &runtime, Tensor &values, const Tensor &positions,
@@ -354,7 +360,24 @@ public:
         rounding_bias_ = rounding_bias(runtime);
         pad_token_id_ = text.at("pad_token_id");
         bidirectional_vision_ = text.value("use_bidirectional_attention", std::string{}) == "vision";
-        for (const auto &[name, shape] : checkpoint_shapes(config_)) {
+        auto shapes = checkpoint_shapes(config_);
+        std::vector<Tensor> gate_up_weights(config_.num_layers());
+        if constexpr (pack_decode_gate_up) {
+            const auto intermediate = text.at("intermediate_size").get<size_t>();
+            for (size_t i = 0; i < config_.num_layers(); ++i) {
+                const auto prefix = "model.language_model.layers." + std::to_string(i) + ".mlp.";
+                auto packed = Tensor::empty_parameter(runtime, {2 * intermediate, config_.hidden_size()}, bf16);
+                // The checkpoint loader writes each original key into its slice of the packed allocation.
+                const auto gate = prefix + "gate_proj.weight";
+                const auto up = prefix + "up_proj.weight";
+                bind_weight(gate, weights::Weight(packed->narrow({{0, 0, intermediate}})));
+                bind_weight(up, weights::Weight(packed->narrow({{0, intermediate, intermediate}})));
+                shapes.erase(gate);
+                shapes.erase(up);
+                gate_up_weights[i] = std::move(packed);
+            }
+        }
+        for (const auto &[name, shape] : shapes) {
             bind_weight(name, weights::Weight(runtime, shape, bf16));
         }
         const auto weight = [&](const std::string &name) { return local_weights_.at(name).tensor(); };
@@ -409,6 +432,7 @@ public:
                 ones,
                 weight(prefix + "mlp.gate_proj.weight"),
                 weight(prefix + "mlp.up_proj.weight"),
+                std::move(gate_up_weights[i]),
                 weight(prefix + "mlp.down_proj.weight"),
                 weight(prefix + "layer_scalar"),
             });
@@ -517,8 +541,16 @@ public:
             submit<Add>(runtime, hidden, attention, hidden);
 
             auto mlp_input = norm(runtime, hidden, layer.pre_mlp_norm, epsilon_);
-            auto gate = linear(runtime, mlp_input, layer.gate);
-            auto up = linear(runtime, mlp_input, layer.up);
+            Tensor gate, up;
+            if (decode && pack_decode_gate_up) {
+                const auto width = layer.gate->size(0);
+                auto packed = linear(runtime, mlp_input, layer.gate_up)->view({2, width});
+                gate = packed->narrow({{0, 0, 1}});
+                up = packed->narrow({{0, 1, 1}});
+            } else {
+                gate = linear(runtime, mlp_input, layer.gate);
+                up = linear(runtime, mlp_input, layer.up);
+            }
             if (decode) {
                 submit<GeluTanhMul>(runtime, gate, up);
             } else {
